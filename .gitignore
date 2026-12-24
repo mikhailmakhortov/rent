@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+data/
+отчеты/
+.build-venv/
+.build-tools/
+build/
+dist/
+installer/
+*.xlsx
+*.dat
+*.log
+*.db
+*.db-*
+runtime*/

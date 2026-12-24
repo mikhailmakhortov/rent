@@ -1,0 +1,2046 @@
+import calendar as calendar_module
+import json
+import os
+import subprocess
+import sys
+import threading
+from datetime import date, datetime, timedelta
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from .db import Database, money, period_bounds
+from .importers import apply_known_report_rules, import_owner_expenses
+from .feature_dialogs import (
+    BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, ReportPreviewDialog,
+    SendingSettingsDialog, SharedExpenseDialog,
+)
+from .reports import default_owner_path, default_summary_path, export_owner_report, export_summary
+from .security import load_credentials, save_credentials
+from .services.backup import create_backup, restore_backup
+from .services.bank import import_statement, list_bank_transactions, rematch_transactions
+from .services.closures import create_closure, list_closures
+from .services.controls import collect_anomalies, financial_state, task_counts
+from .services.delivery import list_deliveries
+from .services.updater import check_for_updates as check_latest_release, download_update, launch_update
+from .site import sync
+from . import __version__
+
+ROOT = (
+    Path(os.environ["RENT_ACCOUNTING_HOME"])
+    if os.environ.get("RENT_ACCOUNTING_HOME")
+    else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "RentAccounting"
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent.parent
+)
+ROOT.mkdir(parents=True, exist_ok=True)
+DATA_DIR = ROOT / "data"
+DB_PATH = DATA_DIR / "rent.db"
+CREDENTIALS_PATH = DATA_DIR / "realtycalendar.dat"
+EXPENSE_CATEGORIES = (
+    "Уборка", "Прачка", "Коммун. пл.", "интернет", "Реалти календарь",
+    "Банк,сайт,склад", "Комиссия Банка", "Хоз. расходы", "Гости", "Кап. вложения", "налог",
+)
+
+
+def fmt_money(value):
+    return f"{money(value):,.2f}".replace(",", " ").replace(".", ",")
+
+
+def current_month():
+    return date.today().strftime("%Y-%m")
+
+
+def period_key(start, end):
+    month = start[:7]
+    month_start, month_end = period_bounds(month)
+    if start == month_start.isoformat() and end == month_end.isoformat():
+        return month
+    return f"{start}_{end}"
+
+
+def ensure_windows_scheduler():
+    if not getattr(sys, "frozen", False) or os.name != "nt":
+        return
+    query = subprocess.run(
+        ["schtasks", "/Query", "/TN", "RentAccountingReadOnlySync"],
+        capture_output=True,
+    )
+    if query.returncode == 0:
+        return
+    subprocess.run(
+        [
+            "schtasks", "/Create", "/TN", "RentAccountingReadOnlySync", "/SC", "HOURLY",
+            "/MO", "6", "/ST", "09:17", "/TR", f'"{sys.executable}" --sync', "/F",
+        ],
+        capture_output=True,
+    )
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Учёт аренды")
+        self.geometry("1360x820")
+        self.minsize(1100, 700)
+        self.configure(bg="#F4F7FB")
+        self.db = Database(DB_PATH)
+        create_backup(DB_PATH)
+        today = date.today()
+        self.from_var = tk.StringVar(value=today.replace(day=1).isoformat())
+        self.to_var = tk.StringVar(value=today.isoformat())
+        self.owner_var = tk.StringVar(value="Все собственники")
+        self.property_var = tk.StringVar(value="Все объекты")
+        self.search_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="Локальная база готова")
+        self.last_sync_error = ""
+        self.sync_running = False
+        self.properties = []
+        self._configure_styles()
+        self._build()
+        self.reload_properties()
+        self.refresh_all()
+        ensure_windows_scheduler()
+        self.after(1500, self.sync_if_stale)
+        self.after(6 * 60 * 60 * 1000, self.periodic_sync)
+
+    def _configure_styles(self):
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        background = "#F4F7FB"
+        foreground = "#172B4D"
+        accent = "#2563EB"
+        style.configure("TFrame", background=background)
+        style.configure("Card.TFrame", background="#FFFFFF")
+        style.configure("TLabel", background=background, foreground=foreground, font=("Segoe UI", 10))
+        style.configure("Card.TLabel", background="#FFFFFF", foreground=foreground, font=("Segoe UI", 10))
+        style.configure("Title.TLabel", background="#FFFFFF", foreground="#0F172A",
+                        font=("Segoe UI Semibold", 19))
+        style.configure("Subtitle.TLabel", background="#FFFFFF", foreground="#64748B",
+                        font=("Segoe UI", 10))
+        style.configure("CalendarTitle.TLabel", background="#FFFFFF", foreground=foreground,
+                        font=("Segoe UI Semibold", 12))
+        style.configure("CalendarWeekday.TLabel", background="#FFFFFF", foreground="#64748B")
+        style.configure("TButton", padding=(12, 8), background="#E8EEF6", foreground=foreground,
+                        borderwidth=0, font=("Segoe UI", 10))
+        style.map("TButton", background=[("active", "#D8E4F2"), ("pressed", "#C7D8EC")])
+        style.configure("Accent.TButton", background=accent, foreground="#FFFFFF",
+                        font=("Segoe UI Semibold", 10))
+        style.map("Accent.TButton", background=[("active", "#1D4ED8"), ("pressed", "#1E40AF")])
+        style.configure("Date.TButton", background="#FFFFFF", foreground=foreground,
+                        padding=(10, 7), arrowcolor=foreground)
+        style.map("Date.TButton", background=[("active", "#EFF6FF")])
+        style.configure("TEntry", fieldbackground="#FFFFFF", foreground=foreground, padding=7)
+        style.configure("TCombobox", fieldbackground="#FFFFFF", background="#FFFFFF",
+                        foreground=foreground, padding=6, arrowcolor="#64748B")
+        style.configure("TCheckbutton", background=background, foreground=foreground)
+        style.configure("TLabelframe", background=background, foreground=foreground)
+        style.configure("TLabelframe.Label", background=background, foreground=foreground,
+                        font=("Segoe UI Semibold", 10))
+        style.configure("TNotebook", background=background, borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(18, 10), background="#E8EEF6",
+                        foreground="#475569", font=("Segoe UI", 10))
+        style.map("TNotebook.Tab", background=[("selected", "#FFFFFF")],
+                  foreground=[("selected", accent)])
+        style.configure("Treeview", background="#FFFFFF", fieldbackground="#FFFFFF",
+                        foreground=foreground, rowheight=32, borderwidth=0,
+                        font=("Segoe UI", 10))
+        style.configure("Treeview.Heading", background="#E8EEF6", foreground="#334155",
+                        padding=(8, 9), font=("Segoe UI Semibold", 9), relief="flat")
+        style.map("Treeview", background=[("selected", "#DBEAFE")],
+                  foreground=[("selected", "#1E3A8A")])
+
+    def _build(self):
+        header = ttk.Frame(self, style="Card.TFrame", padding=(20, 14))
+        header.pack(fill="x")
+        titles = ttk.Frame(header, style="Card.TFrame")
+        titles.pack(side="left")
+        ttk.Label(titles, text="Учёт аренды", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titles, text="Локальная база · автоматическая комиссия · отчёты собственникам",
+                  style="Subtitle.TLabel").pack(anchor="w", pady=(2, 0))
+        search = ttk.Entry(header, textvariable=self.search_var, width=24)
+        search.pack(side="right", padx=6)
+        search.bind("<Return>", lambda event: self.refresh_all())
+        ttk.Label(header, text="Поиск", style="Card.TLabel").pack(side="right")
+        ttk.Button(header, text="Синхронизировать", style="Accent.TButton",
+                   command=self.start_sync).pack(side="right")
+        ttk.Button(header, text="Настройки", command=self.open_settings).pack(side="right", padx=8)
+
+        filters = ttk.Frame(self, style="Card.TFrame", padding=14)
+        filters.pack(fill="x", padx=16, pady=(12, 8))
+        self.range_entry = DateRangeEntry(filters, self.from_var, self.to_var, self.refresh_all)
+        self.range_entry.pack(side="left", padx=(0, 6))
+        ttk.Label(filters, text="Собственник", style="Card.TLabel").pack(side="left", padx=(12, 4))
+        self.owner_box = ttk.Combobox(filters, textvariable=self.owner_var, state="readonly", width=20)
+        self.owner_box.pack(side="left")
+        self.owner_box.bind("<<ComboboxSelected>>", lambda event: self.owner_selected())
+        ttk.Label(filters, text="Объект", style="Card.TLabel").pack(side="left", padx=(10, 4))
+        self.property_box = ttk.Combobox(filters, textvariable=self.property_var, state="readonly", width=25)
+        self.property_box.pack(side="left")
+        self.property_box.bind("<<ComboboxSelected>>", lambda event: self.refresh_all())
+        self.saved_button = ttk.Menubutton(filters, text="Мои фильтры")
+        self.saved_menu = tk.Menu(self.saved_button, tearoff=False)
+        self.saved_button.configure(menu=self.saved_menu)
+        self.saved_button.pack(side="right")
+
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=16, pady=8)
+        self._summary_tab()
+        self._bookings_tab()
+        self._payments_tab()
+        self._reviews_tab()
+        self._expenses_tab()
+        self._owner_tab()
+        self._owners_tab()
+        self._bank_tab()
+        self._control_tab()
+        self._report_history_tab()
+        ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(16, 7),
+                  foreground="#475569").pack(fill="x", side="bottom")
+
+    def _tab(self, title):
+        frame = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(frame, text=title)
+        return frame
+
+    @staticmethod
+    def _tree(frame, columns, widths):
+        container = ttk.Frame(frame)
+        container.pack(fill="both", expand=True)
+        tree = ModernTreeview(container, columns=[x[0] for x in columns], show="headings")
+        tree.tag_configure("even", background="#F8FAFC")
+        for index, ((key, title), width) in enumerate(zip(columns, widths)):
+            display_title = title if index == 0 else f"│  {title}"
+            tree.heading(key, text=display_title, anchor="w", command=lambda column=key: tree.sort_by(column))
+            tree.column(key, width=width, anchor="w", stretch=True)
+        yscroll = ttk.Scrollbar(container, orient="vertical", command=tree.yview)
+        xscroll = ttk.Scrollbar(container, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        container.rowconfigure(0, weight=1)
+        container.columnconfigure(0, weight=1)
+        return tree
+
+    def _summary_tab(self):
+        frame = self._tab("Сводка")
+        tasks = ttk.Frame(frame)
+        tasks.pack(fill="x", pady=(0, 8))
+        self.task_vars = {}
+        for key, label, target in (
+            ("unreviewed", "Платежи к проверке", 2), ("reviews", "Сверка", 3),
+            ("anomalies", "Контроль", 8), ("bank_unmatched", "Банк", 7),
+        ):
+            self.task_vars[key] = tk.StringVar(value=label)
+            ttk.Button(tasks, textvariable=self.task_vars[key],
+                       command=lambda index=target: self.notebook.select(index)).pack(side="left", padx=4)
+        self.task_vars["sync_error"] = tk.StringVar(value="Синхронизация")
+        ttk.Button(tasks, textvariable=self.task_vars["sync_error"], command=self.start_sync).pack(side="left", padx=4)
+        self.summary_totals_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self.summary_totals_var, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=4)
+        self.summary_tree = self._tree(
+            frame,
+            [("name", "Объект"), ("count", "Броней"), ("nights", "Ночей"),
+             ("gross", "С комиссией"), ("commission", "Комиссия"), ("net", "Без комиссии"),
+             ("expenses", "Расходы"), ("profit", "Прибыль")],
+            [240, 65, 65, 115, 105, 115, 110, 115],
+        )
+        ttk.Button(frame, text="Выгрузить общую сводку в Excel", command=self.export_summary).pack(anchor="e", pady=6)
+
+    def _bookings_tab(self):
+        frame = self._tab("Брони")
+        ttk.Label(frame, text="Суммы распределяются по ночам выбранного периода. Аванс: ожидание / получено / разница.",
+                  foreground="#475569").pack(anchor="w", pady=(0, 5))
+        self.bookings_tree = self._tree(
+            frame,
+            [("id", "№"), ("checkin", "Заезд"), ("checkout", "Выезд"), ("property", "Объект"),
+             ("guest", "Гость"), ("source", "Источник"), ("nights", "Ночей"),
+             ("gross", "Сумма"), ("commission", "Комиссия"), ("net", "Без комиссии"),
+             ("advance_expected", "Аванс ожид."), ("advance_received", "Аванс получен"),
+             ("advance_difference", "Разница"), ("advance_status", "Статус аванса"),
+             ("financial_status", "Состояние"), ("debt", "Долг"), ("overpayment", "Переплата"),
+             ("deposit", "Залог")],
+            [90, 85, 85, 170, 150, 105, 55, 90, 90, 95, 95, 95, 85, 135, 125, 90, 95, 85],
+        )
+        self.bookings_tree.tag_configure("advance_ok", background="#FFFFFF", foreground="#16A34A")
+        self.bookings_tree.tag_configure("advance_attention", background="#FFFFFF", foreground="#B45309")
+
+    def _payments_tab(self):
+        frame = self._tab("Платежи")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Изменить", command=self.edit_payment).pack(side="left")
+        ttk.Button(buttons, text="Провести / снять отметку", command=self.toggle_payments).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Провести все видимые", command=self.review_all_visible).pack(side="left")
+        ttk.Label(buttons, text="Чистый доход = по сайту − комиссия").pack(side="left", padx=12)
+        legend = ttk.Frame(frame)
+        legend.pack(fill="x", pady=(2, 6))
+        ttk.Label(legend, text="Новые / не проверенные", foreground="#475569").pack(side="left")
+        ttk.Label(legend, text="Проведено", foreground="#16A34A").pack(side="left", padx=12)
+        ttk.Label(legend, text="Требуют внимания", foreground="#B45309").pack(side="left")
+        self.payments_totals_var = tk.StringVar()
+        ttk.Label(legend, textvariable=self.payments_totals_var, font=("Segoe UI Semibold", 10)).pack(side="right")
+        self.payments_tree = self._tree(
+            frame,
+            [("date", "Дата"), ("booking", "№ брони"), ("property", "Объект"), ("guest", "Гость"),
+             ("invoice", "Счёт"), ("amount", "По сайту"), ("commission", "Комиссия"),
+             ("net", "Чистый доход"), ("reviewed", "Проведено"), ("edited", "Изменён"),
+             ("comment", "Комментарий")],
+            [140, 85, 160, 145, 105, 90, 90, 95, 70, 70, 180],
+        )
+        self.payments_tree.tag_configure("new", background="#FFFFFF", foreground="#475569")
+        self.payments_tree.tag_configure("reviewed", background="#FFFFFF", foreground="#16A34A")
+        self.payments_tree.tag_configure("attention", background="#FFFFFF", foreground="#B45309")
+        self.payments_tree.configure(selectmode="extended")
+        self.payments_tree.bind("<Double-1>", lambda event: self.edit_payment())
+
+    def _reviews_tab(self):
+        frame = self._tab("Сверка (0)")
+        self.reviews_frame = frame
+        self.review_tab_index = 3
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Принять данные сайта", command=lambda: self.resolve_review(True)).pack(side="left")
+        ttk.Button(buttons, text="Оставить локальные", command=lambda: self.resolve_review(False)).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Открыть корректировку", command=self.edit_review_booking).pack(side="left")
+        ttk.Button(buttons, text="История", command=self.show_booking_history).pack(side="left", padx=5)
+        self.reviews_tree = self._tree(
+            frame,
+            [("id", "№ брони"), ("property", "Объект"), ("dates", "Даты"),
+             ("payments", "Платежи итого"), ("site", "Сайт: сумма / комиссия"),
+             ("local", "Локально: сумма / комиссия"), ("changes", "Причина сверки")],
+            [90, 170, 165, 120, 180, 190, 300],
+        )
+        self.reviews_tree.bind("<<TreeviewSelect>>", lambda event: self.load_review_editor())
+        editor = ttk.LabelFrame(frame, text="Локальная корректировка выбранной брони", padding=10)
+        editor.pack(fill="x", pady=(8, 0))
+        self.review_cash_var = tk.StringVar(value="Выберите бронь для просмотра разницы")
+        ttk.Label(editor, textvariable=self.review_cash_var).grid(row=0, column=0, columnspan=8, sticky="w", pady=4)
+        self.review_total_var = tk.StringVar()
+        self.review_commission_var = tk.StringVar()
+        self.review_nights_var = tk.StringVar()
+        self.review_reason_var = tk.StringVar()
+        ttk.Label(editor, text="Стоимость").grid(row=1, column=0, sticky="w")
+        ttk.Entry(editor, textvariable=self.review_total_var, width=14).grid(row=2, column=0, padx=(0, 8))
+        ttk.Label(editor, text="Комиссия").grid(row=1, column=1, sticky="w")
+        ttk.Entry(editor, textvariable=self.review_commission_var, width=14).grid(row=2, column=1, padx=8)
+        ttk.Label(editor, text="Фактически суток").grid(row=1, column=2, sticky="w")
+        ttk.Entry(editor, textvariable=self.review_nights_var, width=12).grid(row=2, column=2, padx=8)
+        ttk.Label(editor, text="Причина").grid(row=1, column=3, sticky="w")
+        reason_box = ttk.Combobox(
+            editor, textvariable=self.review_reason_var, state="readonly", width=20,
+            values=("", "незаезд", "ранний выезд", "частичный возврат", "другое"),
+        )
+        reason_box.grid(row=2, column=3, padx=8)
+        reason_box.bind("<<ComboboxSelected>>", lambda event: self.review_reason_changed())
+        ttk.Button(editor, text="Сохранить в локальную базу", style="Accent.TButton",
+                   command=self.save_review_edit).grid(row=2, column=4, padx=(16, 0))
+
+    def _expenses_tab(self):
+        frame = self._tab("Расходы")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Добавить", command=self.add_expense).pack(side="left")
+        ttk.Button(buttons, text="Изменить", command=self.edit_expense).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Удалить", command=self.delete_expense).pack(side="left")
+        ttk.Button(buttons, text="Шаблон", command=lambda: ExpenseTemplateDialog(self)).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Общий расход", command=self.add_shared_expense).pack(side="left")
+        ttk.Button(buttons, text="Импорт из старого Excel", command=self.import_expenses).pack(side="right")
+        self.expenses_tree = self._tree(
+            frame,
+            [("id", "ID"), ("date", "Дата"), ("property", "Объект"), ("category", "Категория"),
+             ("amount", "Сумма"), ("comment", "Комментарий"), ("source", "Источник")],
+            [55, 90, 180, 180, 100, 300, 180],
+        )
+
+    def _owner_tab(self):
+        frame = self._tab("Отчёт собственнику")
+        self.owner_info_var = tk.StringVar(value="Выберите объект и период")
+        ttk.Label(frame, textvariable=self.owner_info_var, font=("Segoe UI", 11, "bold"), wraplength=1100).pack(anchor="w", pady=8)
+        self.owner_detail_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self.owner_detail_var, justify="left", wraplength=1100).pack(anchor="w", pady=4)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=10)
+        ttk.Button(buttons, text="Сформировать Excel", command=self.export_owner).pack(side="left")
+        ttk.Button(buttons, text="Предпросмотр", command=self.preview_owner).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Зафиксировать версию", command=self.close_owner_period).pack(side="left")
+        ttk.Button(buttons, text="Отправить", command=self.send_owner_report).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Настроить отправку", command=lambda: SendingSettingsDialog(self)).pack(side="left")
+        ttk.Button(buttons, text="Проценты и реквизиты", command=self.edit_property).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Назначить объекты собственнику", command=self.assign_owner).pack(side="left")
+        ttk.Button(buttons, text="Добавить корректировку", command=self.add_adjustment).pack(side="left", padx=6)
+        ttk.Label(frame, text="Корректировки после разделения прибыли (плюс — доплата собственнику, минус — удержание):",
+                  wraplength=1100).pack(anchor="w", pady=(12, 4))
+        self.adjustments_tree = self._tree(
+            frame, [("id", "ID"), ("amount", "Сумма"), ("comment", "Комментарий")], [60, 120, 650]
+        )
+        self.adjustments_tree.configure(height=7)
+        ttk.Button(frame, text="Удалить выбранную корректировку", command=self.delete_adjustment).pack(anchor="w", pady=5)
+
+    def _bank_tab(self):
+        frame = self._tab("Банк")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Импорт CSV / Excel", style="Accent.TButton",
+                   command=self.import_bank).pack(side="left")
+        ttk.Button(buttons, text="Повторить сопоставление", command=self.rematch_bank).pack(side="left", padx=6)
+        self.bank_tree = self._tree(
+            frame,
+            [("id", "ID"), ("date", "Дата"), ("amount", "Сумма"), ("counterparty", "Контрагент"),
+             ("purpose", "Назначение"), ("booking", "Бронь"), ("status", "Статус"), ("details", "Сопоставление")],
+            [50, 90, 100, 170, 300, 90, 110, 300],
+        )
+
+    def _control_tab(self):
+        frame = self._tab("Контроль")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Обновить", command=self.refresh_all).pack(side="left")
+        ttk.Button(buttons, text="Перейти к броне", style="Accent.TButton",
+                   command=lambda: self.open_anomaly_target(1)).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Показать платежи", command=lambda: self.open_anomaly_target(2)).pack(side="left")
+        ttk.Button(buttons, text="Открыть корректировку", command=self.edit_anomaly).pack(side="left", padx=6)
+        ttk.Label(buttons, text="Двойной щелчок — переход к броне").pack(side="left", padx=12)
+        self.control_detail_var = tk.StringVar(value="Выберите проблему для диагностики")
+        ttk.Label(frame, textvariable=self.control_detail_var, wraplength=1200,
+                  foreground="#475569").pack(anchor="w", pady=5)
+        self.control_tree = self._tree(
+            frame, [("type", "Правило"), ("booking", "ID брони"), ("message", "Описание")],
+            [200, 110, 700],
+        )
+        self.control_tree.bind("<<TreeviewSelect>>", lambda event: self.show_anomaly_details())
+        self.control_tree.bind("<Double-1>", lambda event: self.open_anomaly_target(1))
+
+    def _report_history_tab(self):
+        frame = self._tab("История отчётов")
+        ttk.Label(frame, text="Зафиксированные версии", font=("Segoe UI Semibold", 11)).pack(anchor="w")
+        self.closures_tree = self._tree(
+            frame,
+            [("id", "ID"), ("period", "Период"), ("scope", "Отчёт"), ("version", "Версия"),
+             ("created", "Зафиксирован"), ("changed", "Изменился"), ("path", "Файл")],
+            [45, 180, 220, 60, 160, 85, 400],
+        )
+        self.closures_tree.configure(height=8)
+        self.closures_tree.bind("<Double-1>", lambda event: self.open_closure_report())
+        ttk.Label(frame, text="Журнал отправок", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(10, 0))
+        self.deliveries_tree = self._tree(
+            frame,
+            [("id", "ID"), ("owner", "Собственник"), ("channel", "Канал"), ("recipient", "Получатель"),
+             ("status", "Статус"), ("created", "Создано"), ("error", "Ошибка")],
+            [45, 180, 80, 220, 90, 160, 350],
+        )
+        self.deliveries_tree.configure(height=7)
+
+    def _owners_tab(self):
+        frame = self._tab("Собственники")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Добавить собственника", style="Accent.TButton",
+                   command=self.add_owner).pack(side="left")
+        ttk.Button(buttons, text="Изменить контакты", command=self.edit_owner).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Назначить объекты", command=self.assign_selected_owner).pack(side="left")
+        ttk.Label(buttons, text="Контакты используются локально для последующей отправки отчётов").pack(
+            side="left", padx=16
+        )
+        self.owners_tree = self._tree(
+            frame,
+            [("id", "ID"), ("name", "ФИО"), ("phone", "Телефон"), ("email", "Почта"),
+             ("telegram", "Telegram"), ("count", "Объектов"), ("objects", "Объекты")],
+            [50, 190, 140, 200, 140, 75, 400],
+        )
+        self.owners_tree.bind("<Double-1>", lambda event: self.edit_owner())
+
+    def _refresh_bank(self):
+        self.bank_tree.delete(*self.bank_tree.get_children())
+        labels = {"matched": "Сопоставлено", "unmatched": "Не найдено", "ambiguous": "Неоднозначно"}
+        for item in list_bank_transactions(self.db):
+            if not self._matches(item):
+                continue
+            self.bank_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], item["transaction_date"], fmt_money(item["amount"]), item["counterparty"],
+                item["purpose"], item["booking_id"] or "—", labels.get(item["match_status"], item["match_status"]),
+                item["match_details"],
+            ))
+
+    def _refresh_control(self, start, end):
+        self.control_tree.delete(*self.control_tree.get_children())
+        for item in self.current_anomalies:
+            if not self._matches(item):
+                continue
+            self.control_tree.insert("", "end", values=(
+                item["type"], item["booking_id"] or "—", item["message"],
+            ))
+
+    def selected_anomaly_booking(self):
+        selected = self.control_tree.selection()
+        if not selected:
+            return None
+        value = str(self.control_tree.item(selected[0], "values")[1]).lstrip("│ ").strip()
+        return int(value) if value.isdigit() else None
+
+    def open_anomaly_target(self, tab_index):
+        booking_id = self.selected_anomaly_booking()
+        if not booking_id:
+            messagebox.showinfo("Контроль", "Выберите проблему с ID брони")
+            return
+        booking = self.db.get_booking(booking_id)
+        if not booking:
+            messagebox.showinfo("Контроль", "Бронь не найдена. Синхронизируйте данные")
+            return
+        self.search_var.set(str(booking_id))
+        self.owner_var.set("Все собственники")
+        self.update_property_values()
+        self.property_var.set("Все объекты")
+        checkin = date.fromisoformat(booking["checkin"])
+        checkout = date.fromisoformat(booking["checkout"])
+        period_end = checkout - timedelta(days=1) if checkout > checkin else checkout
+        payment_dates = [
+            date.fromisoformat(item["paid_at"][:10])
+            for item in self.db.list_payments() if item["booking_id"] == booking_id
+        ]
+        if payment_dates:
+            checkin = min(checkin, min(payment_dates))
+            period_end = max(period_end, max(payment_dates))
+        self.from_var.set(checkin.isoformat())
+        self.to_var.set(period_end.isoformat())
+        self.refresh_all()
+        self.notebook.select(tab_index)
+
+    def show_anomaly_details(self):
+        booking_id = self.selected_anomaly_booking()
+        if not booking_id:
+            self.control_detail_var.set("Выберите проблему с ID брони")
+            return
+        state = financial_state(self.db, booking_id)
+        self.control_detail_var.set(
+            f"Бронь {booking_id} · {state['status']} · стоимость {fmt_money(state['gross'])} ₽ · "
+            f"поступления {fmt_money(state['positive'])} ₽ · возвраты {fmt_money(state['refunds'])} ₽ · "
+            f"долг {fmt_money(state['debt'])} ₽ · переплата {fmt_money(state['overpayment'])} ₽ · "
+            f"залог {fmt_money(state['deposit'])} ₽ · аванс: {state['advance']['status']}"
+        )
+
+    def edit_anomaly(self):
+        booking_id = self.selected_anomaly_booking()
+        if not booking_id:
+            messagebox.showinfo("Контроль", "Выберите проблему с ID брони")
+            return
+        payment = next((x for x in self.db.list_payments() if x["booking_id"] == booking_id), None)
+        if not payment:
+            messagebox.showinfo("Корректировка", "У брони нет платежа для открытия редактора")
+            return
+        PaymentDialog(self, self.db, payment)
+        self.refresh_all()
+
+    def _refresh_report_history(self):
+        self.closures_tree.delete(*self.closures_tree.get_children())
+        for item in list_closures(self.db):
+            self.closures_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], f"{item['period_start']} — {item['period_end']}",
+                item["owner_name"] or item["property_name"], item["version"], item["created_at"],
+                "Да" if item["changed_after_close"] else "Нет", item["report_path"],
+            ))
+        self.deliveries_tree.delete(*self.deliveries_tree.get_children())
+        for item in list_deliveries(self.db):
+            self.deliveries_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], item["owner_name"], item["channel"], item["recipient"],
+                item["status"], item["created_at"], item["error"],
+            ))
+
+    def _refresh_owners(self):
+        self.owners_tree.delete(*self.owners_tree.get_children())
+        for item in self.db.list_owner_directory():
+            if not self._matches(item):
+                continue
+            self.owners_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], item["full_name"], item["phone"], item["email"], item["telegram"],
+                item["properties_count"], item["property_names"] or "",
+            ))
+
+    def selected_directory_owner(self):
+        selected = self.owners_tree.selection()
+        if not selected:
+            return None
+        return self.db.get_owner(int(selected[0]))
+
+    def add_owner(self):
+        OwnerDialog(self, self.db)
+
+    def edit_owner(self):
+        owner = self.selected_directory_owner()
+        if not owner:
+            messagebox.showinfo("Собственники", "Выберите собственника")
+            return
+        OwnerDialog(self, self.db, owner)
+
+    def assign_selected_owner(self):
+        owner = self.selected_directory_owner()
+        if not owner:
+            messagebox.showinfo("Собственники", "Выберите собственника")
+            return
+        self.owner_var.set(owner["full_name"])
+        self.update_property_values()
+        OwnerAssignmentDialog(self, self.db)
+
+    def validate_period(self):
+        parsed = []
+        for value in (self.from_var.get().strip(), self.to_var.get().strip()):
+            for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
+                try:
+                    parsed.append(datetime.strptime(value, pattern).date())
+                    break
+                except ValueError:
+                    continue
+            else:
+                raise ValueError("Дата должна быть в формате ГГГГ-ММ-ДД или ДД.ММ.ГГГГ")
+        start, end = parsed
+        if start > end:
+            raise ValueError("Дата начала должна быть не позже даты окончания")
+        self.from_var.set(start.isoformat())
+        self.to_var.set(end.isoformat())
+        return start.isoformat(), end.isoformat()
+
+    def set_current_month(self):
+        start, end = period_bounds(current_month())
+        self.from_var.set(start.isoformat())
+        self.to_var.set(end.isoformat())
+        self.refresh_all()
+
+    def selected_property_id(self):
+        name = self.property_var.get()
+        for prop in self.properties:
+            if prop["name"] == name:
+                return prop["id"]
+        return None
+
+    def selected_property(self, required=True):
+        property_id = self.selected_property_id()
+        prop = self.db.get_property(property_id) if property_id else None
+        if required and not prop:
+            raise ValueError("Выберите конкретный объект в верхнем поле")
+        return prop
+
+    def _matches(self, item):
+        query = self.search_var.get().strip().casefold()
+        return not query or query in json.dumps(item, ensure_ascii=False, default=str).casefold()
+
+    def refresh_saved_filters(self):
+        self.saved_menu.delete(0, "end")
+        self.saved_menu.add_command(label="Сохранить текущий фильтр…", command=self.save_current_filter)
+        self.saved_menu.add_separator()
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT * FROM saved_filters ORDER BY name").fetchall()
+        for row in rows:
+            self.saved_menu.add_command(label=row["name"], command=lambda key=row["id"]: self.apply_saved_filter(key))
+
+    def save_current_filter(self):
+        try:
+            start, end = self.validate_period()
+            name = simpledialog.askstring("Мой фильтр", "Название:", parent=self)
+            if not name or not name.strip():
+                return
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            with self.db.connect() as conn:
+                conn.execute(
+                    """INSERT OR REPLACE INTO saved_filters(name, period_start, period_end, owner_name,
+                       property_id, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (name.strip(), start, end, self.selected_owner() or "", self.selected_property_id(), now),
+                )
+            self.refresh_saved_filters()
+        except Exception as exc:
+            messagebox.showerror("Фильтр", str(exc))
+
+    def apply_saved_filter(self, filter_id):
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM saved_filters WHERE id = ?", (filter_id,)).fetchone()
+        if not row:
+            return
+        self.from_var.set(row["period_start"])
+        self.to_var.set(row["period_end"])
+        self.owner_var.set(row["owner_name"] or "Все собственники")
+        self.update_property_values()
+        if row["property_id"]:
+            prop = self.db.get_property(row["property_id"])
+            self.property_var.set(prop["name"] if prop else "Все объекты")
+        self.refresh_all()
+
+    def reload_properties(self):
+        current_owner = self.owner_var.get()
+        owners = ["Все собственники"] + self.db.list_owners()
+        self.owner_box["values"] = owners
+        self.owner_var.set(current_owner if current_owner in owners else "Все собственники")
+        current = self.property_var.get()
+        self.properties = self.db.list_properties(active_only=True)
+        self.update_property_values()
+        self.refresh_saved_filters()
+
+    def update_property_values(self):
+        owner = self.owner_var.get()
+        owner_name = None if owner == "Все собственники" else owner
+        current = self.property_var.get()
+        available = self.db.list_properties(active_only=True, owner_name=owner_name)
+        names = ["Все объекты"] + [x["name"] for x in available]
+        self.property_box["values"] = names
+        self.property_var.set(current if current in names else "Все объекты")
+
+    def owner_selected(self):
+        self.property_var.set("Все объекты")
+        self.update_property_values()
+        self.refresh_all()
+
+    def selected_owner(self):
+        value = self.owner_var.get()
+        return None if value == "Все собственники" else value
+
+    def refresh_all(self):
+        try:
+            start, end = self.validate_period()
+        except ValueError as exc:
+            messagebox.showerror("Период", str(exc))
+            return
+        property_id = self.selected_property_id()
+        owner_name = self.selected_owner()
+        self.current_anomalies = collect_anomalies(self.db, start, end)
+        self._refresh_tasks(start, end)
+        self._refresh_summary(start, end, property_id, owner_name)
+        self._refresh_bookings(start, end, property_id, owner_name)
+        self._refresh_payments(start, end, property_id, owner_name)
+        self._refresh_reviews(start, end)
+        self._refresh_expenses(start, end, property_id, owner_name)
+        self._refresh_owner(start, end, property_id, owner_name)
+        self._refresh_owners()
+        self._refresh_bank()
+        self._refresh_control(start, end)
+        self._refresh_report_history()
+
+    def _refresh_tasks(self, start, end):
+        counts = task_counts(self.db, start, end, self.current_anomalies)
+        self.task_vars["unreviewed"].set(f"Платежи к проверке: {counts['unreviewed']}")
+        self.task_vars["reviews"].set(f"Сверка: {counts['reviews']}")
+        self.task_vars["anomalies"].set(f"Контроль: {counts['anomalies']}")
+        self.task_vars["bank_unmatched"].set(f"Банк: {counts['bank_unmatched']}")
+        self.task_vars["sync_error"].set(
+            "Повторить синхронизацию — ошибка" if counts["sync_error"] else "Синхронизация: успешно"
+        )
+
+    def _refresh_summary(self, start, end, property_id, owner_name):
+        self.summary_tree.delete(*self.summary_tree.get_children())
+        rows = [item for item in self.db.summary(
+            start=start, end=end, property_id=property_id, owner_name=owner_name
+        ) if self._matches(item)]
+        totals = {"gross": 0, "commission": 0, "net": 0, "expenses": 0, "profit": 0}
+        for item in rows:
+            for key in totals:
+                totals[key] += item[key]
+            self.summary_tree.insert("", "end", values=(
+                item["name"], item["bookings_count"], item["nights"], fmt_money(item["gross"]),
+                fmt_money(item["commission"]), fmt_money(item["net"]), fmt_money(item["expenses"]),
+                fmt_money(item["profit"]),
+            ))
+        self.summary_totals_var.set(
+            f"Итого: доход без комиссии {fmt_money(totals['net'])} ₽; "
+            f"расходы {fmt_money(totals['expenses'])} ₽; прибыль {fmt_money(totals['profit'])} ₽"
+        )
+
+    def _refresh_bookings(self, start, end, property_id, owner_name):
+        self.bookings_tree.delete(*self.bookings_tree.get_children())
+        for item in self.db.list_bookings(property_id=property_id, start=start, end=end, owner_name=owner_name):
+            if not self._matches(item):
+                continue
+            advance = self.db.advance_info(item["id"])
+            state = financial_state(self.db, item["id"])
+            if advance["expected"]:
+                advance_values = (
+                    fmt_money(advance["expected"]), fmt_money(advance["received"]),
+                    fmt_money(advance["difference"]), advance["status"],
+                )
+                tag = "advance_ok" if advance["status"] == "Оплачен" else "advance_attention"
+            else:
+                advance_values = ("—", "—", "—", "Не задан")
+                tag = None
+            self.bookings_tree.insert(
+                "", "end", iid=str(item["id"]), tags=(tag,) if tag else (), values=(
+                    item["id"], item["checkin"], item["checkout"], item["property_name"], item["guest_name"],
+                    item["source"], item["effective_nights"], fmt_money(item["gross_amount"]),
+                    fmt_money(item["platform_commission"]), fmt_money(item["net_amount"]),
+                    *advance_values, state["status"], fmt_money(state["debt"]),
+                    fmt_money(state["overpayment"]), fmt_money(state["deposit"]),
+                ),
+            )
+
+    def _refresh_payments(self, start, end, property_id, owner_name):
+        self.payments_tree.delete(*self.payments_tree.get_children())
+        rows = [item for item in self.db.list_payments(
+            property_id=property_id, start=start, end=end, owner_name=owner_name
+        ) if self._matches(item)]
+        for item in rows:
+            self.payments_tree.insert(
+                "", "end", iid=item["fingerprint"],
+                tags=("attention" if item["needs_attention"] else "reviewed" if item["reviewed"] else "new",), values=(
+                    item["paid_at"].replace("T", " ")[:16], item["booking_id"], item["property_name"],
+                    item["guest_name"], item["invoice_name"], fmt_money(item["amount"]),
+                    fmt_money(item["commission_amount"]), fmt_money(item["net_amount"]),
+                    "Да" if item["reviewed"] else "Нет", "Да" if item["edited"] else "Нет", item["comment"],
+                ),
+            )
+        self.payments_totals_var.set(
+            f"По сайту: {fmt_money(sum(x['amount'] for x in rows))} ₽  ·  "
+            f"Комиссия: {fmt_money(sum(x['commission_amount'] for x in rows))} ₽  ·  "
+            f"Чистый доход: {fmt_money(sum(x['net_amount'] for x in rows))} ₽"
+        )
+
+    def load_review_editor(self):
+        selected = self.reviews_tree.selection()
+        if not selected:
+            return
+        booking_id = int(selected[0])
+        booking = self.db.get_booking(booking_id)
+        paid_total = money(sum(
+            item["amount"] for item in self.db.list_payments() if item["booking_id"] == booking_id
+        ))
+        difference = money(paid_total - booking["gross_amount"])
+        self.review_cash_var.set(
+            f"Платежи: {fmt_money(paid_total)} ₽; локальная стоимость: {fmt_money(booking['gross_amount'])} ₽; "
+            f"разница: {fmt_money(difference)} ₽"
+        )
+        self.review_total_var.set(f"{booking['gross_amount'] - booking['additional_amount']:.2f}")
+        self.review_commission_var.set(f"{booking['platform_commission']:.2f}")
+        self.review_nights_var.set(str(booking["actual_nights"] if booking["actual_nights"] is not None else booking["nights"]))
+        self.review_reason_var.set(booking["correction_reason"] or "")
+
+    def review_reason_changed(self):
+        if self.review_reason_var.get() == "незаезд":
+            self.review_nights_var.set("0")
+
+    def save_review_edit(self):
+        booking_id = self._selected_review_booking()
+        if not booking_id:
+            return
+        try:
+            total = float(self.review_total_var.get().replace(" ", "").replace(",", "."))
+            commission = float(self.review_commission_var.get().replace(" ", "").replace(",", "."))
+            reason = self.review_reason_var.get()
+            actual_nights = int(self.review_nights_var.get()) if reason else None
+            self.db.update_booking_financials(booking_id, total, commission, reason, actual_nights)
+            self.refresh_all()
+            self.status_var.set(f"Бронь {booking_id}: корректировка сохранена в локальную базу")
+        except Exception as exc:
+            messagebox.showerror("Локальная корректировка", str(exc))
+
+    def _refresh_reviews(self, start, end):
+        self.reviews_tree.delete(*self.reviews_tree.get_children())
+        rows = self.db.list_booking_reviews(start=start, end=end)
+        labels = {
+            "checkin": "заезд", "checkout": "выезд", "nights": "сутки",
+            "gross_amount": "стоимость", "additional_amount": "допуслуги",
+            "platform_commission": "комиссия",
+        }
+        for item in rows:
+            if not self._matches(item):
+                continue
+            try:
+                details = json.loads(item["change_details"] or "{}")
+            except ValueError:
+                details = {}
+            changes = []
+            for key, values in details.items():
+                if key == "payment_reconciliation":
+                    changes.append(values.get("message", "Требуется сверка возврата"))
+                else:
+                    changes.append(
+                        f"{labels.get(key, key)}: {values.get('before')} → {values.get('after')}"
+                    )
+            paid_total = money(sum(
+                payment["amount"] for payment in self.db.list_payments()
+                if payment["booking_id"] == item["id"]
+            ))
+            self.reviews_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], item["property_name"], f"{item['checkin']} — {item['checkout']}",
+                fmt_money(paid_total),
+                f"{fmt_money(item['site_gross_amount'])} / {fmt_money(item['site_platform_commission'])}",
+                f"{fmt_money(item['gross_amount'])} / {fmt_money(item['platform_commission'])}",
+                "; ".join(changes),
+            ))
+        self.notebook.tab(self.review_tab_index, text=f"Сверка ({len(rows)})")
+
+    def _selected_review_booking(self):
+        selected = self.reviews_tree.selection()
+        if not selected:
+            messagebox.showinfo("Сверка", "Выберите бронь")
+            return None
+        return int(selected[0])
+
+    def resolve_review(self, accept_site):
+        booking_id = self._selected_review_booking()
+        if not booking_id:
+            return
+        text = "Заменить локальные суммы текущими данными сайта?" if accept_site else "Оставить локальную версию и завершить сверку?"
+        if messagebox.askyesno("Сверка", text):
+            self.db.resolve_booking_review(booking_id, accept_site)
+            self.refresh_all()
+
+    def edit_review_booking(self):
+        booking_id = self._selected_review_booking()
+        if not booking_id:
+            return
+        payment = next((x for x in self.db.list_payments() if x["booking_id"] == booking_id), None)
+        if not payment:
+            messagebox.showinfo("Корректировка", "У этой брони нет платежа. Откройте её через список броней после синхронизации")
+            return
+        PaymentDialog(self, self.db, payment)
+        self.refresh_all()
+
+    def show_booking_history(self):
+        booking_id = self._selected_review_booking()
+        if not booking_id:
+            return
+        rows = self.db.booking_history(booking_id)
+        window = tk.Toplevel(self)
+        window.title(f"История брони {booking_id}")
+        window.geometry("850x500")
+        text = tk.Text(window, wrap="word", font=("Consolas", 10))
+        text.pack(fill="both", expand=True, padx=8, pady=8)
+        for row in rows:
+            text.insert("end", f"{row['changed_at']} — {row['event_type']}\n")
+            try:
+                details = json.dumps(json.loads(row["details"]), ensure_ascii=False, indent=2)
+            except ValueError:
+                details = row["details"]
+            text.insert("end", f"{details}\n\n")
+        text.configure(state="disabled")
+
+    def _refresh_expenses(self, start, end, property_id, owner_name):
+        self.expenses_tree.delete(*self.expenses_tree.get_children())
+        for item in self.db.list_expenses(property_id=property_id, start=start, end=end, owner_name=owner_name):
+            if not self._matches(item):
+                continue
+            self.expenses_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], item["expense_date"], item["property_name"], item["category"],
+                fmt_money(item["amount"]), item["comment"], item["source"],
+            ))
+
+    def _refresh_owner(self, start, end, property_id, owner_name):
+        self.adjustments_tree.delete(*self.adjustments_tree.get_children())
+        if not property_id and not owner_name:
+            self.owner_info_var.set("Выберите собственника или конкретный объект")
+            self.owner_detail_var.set("")
+            return
+        if property_id:
+            data = self.db.report_data(property_id, start=start, end=end)
+            prop = data["property"]
+            self.owner_info_var.set(
+                f"{prop['name']} — {start} … {end}; управление {prop['manager_percent']:g}%, "
+                f"собственнику {prop['owner_percent']:g}%"
+            )
+        else:
+            data = self.db.owner_report_data(owner_name, start=start, end=end)
+            self.owner_info_var.set(
+                f"{owner_name} — объектов: {len(data['properties'])}; период: {start} … {end}"
+            )
+        self.owner_detail_var.set(
+            f"Ночей: {data['nights']}; доход без комиссии: {fmt_money(data['income'])} ₽; "
+            f"расходы: {fmt_money(data['expense_total'])} ₽; прибыль: {fmt_money(data['profit'])} ₽.\n"
+            f"Управление: {fmt_money(data['manager'])} ₽; собственнику после корректировок: "
+            f"{fmt_money(data['owner_total'])} ₽."
+        )
+        for item in data["adjustments"]:
+            self.adjustments_tree.insert("", "end", iid=str(item["id"]),
+                                         values=(item["id"], fmt_money(item["amount"]), item["comment"]))
+
+    def sync_if_stale(self):
+        last = self.db.get_meta("last_sync")
+        if not last:
+            self.status_var.set("Нажмите «Синхронизировать» для первого чтения данных")
+            return
+        try:
+            age = datetime.now().astimezone() - datetime.fromisoformat(last)
+            if age.total_seconds() > 6 * 3600:
+                self.start_sync()
+        except ValueError:
+            pass
+
+    def periodic_sync(self):
+        self.start_sync()
+        self.after(6 * 60 * 60 * 1000, self.periodic_sync)
+
+    def start_sync(self):
+        if self.sync_running:
+            return
+        try:
+            start, end = self.validate_period()
+            load_credentials(CREDENTIALS_PATH)
+        except ValueError as exc:
+            messagebox.showerror("Период", str(exc))
+            return
+        except Exception:
+            self.status_var.set("Сначала укажите доступ к RealtyCalendar в настройках")
+            self.open_settings()
+            return
+        today = date.today()
+        period_start, period_end = date.fromisoformat(start), date.fromisoformat(end)
+        payments_start = min(period_start, today)
+        payments_end = min(period_end, today)
+        if payments_start > payments_end:
+            payments_start = payments_end = today
+        self.sync_running = True
+        self.status_var.set("Синхронизация выбранного периода: только чтение данных с сайта…")
+
+        def worker():
+            try:
+                bookings, payments, expenses = sync(
+                    DB_PATH, CREDENTIALS_PATH, start=period_start, end=period_end,
+                    payments_start=payments_start, payments_end=payments_end,
+                    progress=lambda text: self.after(0, self.status_var.set, text),
+                )
+                apply_known_report_rules(self.db)
+                self.after(0, self.sync_done, bookings, payments, expenses)
+            except Exception as exc:
+                self.after(0, self.sync_failed, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def sync_done(self, bookings, payments, expenses):
+        self.sync_running = False
+        self.last_sync_error = ""
+        self.reload_properties()
+        self.refresh_all()
+        self.status_var.set(f"Синхронизировано: {bookings} броней, {payments} платежей, {expenses} расходов")
+
+    def sync_failed(self, error):
+        self.sync_running = False
+        self.last_sync_error = error
+        self.status_var.set("Ошибка синхронизации — доступен повторный запуск")
+        self.refresh_all()
+        messagebox.showerror("Синхронизация", error)
+
+    def edit_payment(self):
+        selected = self.payments_tree.selection()
+        if len(selected) != 1:
+            messagebox.showinfo("Платежи", "Выберите один платёж для редактирования")
+            return
+        item = self.db.get_payment(selected[0])
+        if item:
+            PaymentDialog(self, self.db, item)
+            self.refresh_all()
+
+    def toggle_payments(self):
+        selected = self.payments_tree.selection()
+        if not selected:
+            messagebox.showinfo("Платежи", "Выберите один или несколько платежей")
+            return
+        for fingerprint in selected:
+            item = self.db.get_payment(fingerprint)
+            if item:
+                self.db.set_payment_reviewed(fingerprint, not item["reviewed"])
+        self.refresh_all()
+        self.status_var.set(f"Обновлено платежей: {len(selected)}. Изменения сохранены локально")
+
+    def review_all_visible(self):
+        ids = self.payments_tree.get_children()
+        if not ids:
+            return
+        if messagebox.askyesno("Массовое проведение", f"Отметить как проведённые все видимые платежи: {len(ids)}?"):
+            for fingerprint in ids:
+                self.db.set_payment_reviewed(fingerprint, True)
+            self.refresh_all()
+
+    def export_summary(self):
+        try:
+            start, end = self.validate_period()
+            path = default_summary_path(ROOT, period_key(start, end))
+            export_summary(
+                self.db, None, path, start=start, end=end,
+                property_id=self.selected_property_id(), owner_name=self.selected_owner(),
+            )
+            self.status_var.set(f"Файл сохранён: {path}")
+            if messagebox.askyesno("Excel", f"Сводка сохранена:\n{path}\n\nОткрыть файл?"):
+                os.startfile(path)
+        except Exception as exc:
+            messagebox.showerror("Выгрузка", str(exc))
+
+    def current_owner_data(self):
+        start, end = self.validate_period()
+        property_id = self.selected_property_id()
+        owner_name = self.selected_owner()
+        if property_id:
+            return self.db.report_data(property_id, start=start, end=end)
+        if owner_name:
+            return self.db.owner_report_data(owner_name, start=start, end=end)
+        raise ValueError("Выберите собственника или конкретный объект")
+
+    def export_owner(self):
+        try:
+            data = self.current_owner_data()
+            path = default_owner_path(ROOT, data)
+            export_owner_report(data, path)
+            self.status_var.set(f"Файл сохранён: {path}")
+            if messagebox.askyesno("Отчёт собственнику", f"Отчёт сохранён:\n{path}\n\nОткрыть файл?"):
+                os.startfile(path)
+        except Exception as exc:
+            messagebox.showerror("Отчёт собственнику", str(exc))
+
+    def preview_owner(self):
+        try:
+            ReportPreviewDialog(self, self.current_owner_data(), self.export_owner)
+        except Exception as exc:
+            messagebox.showerror("Предпросмотр", str(exc))
+
+    def close_owner_period(self):
+        try:
+            data = self.current_owner_data()
+            base = default_owner_path(ROOT, data)
+            version_path = base.with_name(f"{base.stem}_v{datetime.now():%Y%m%d-%H%M%S-%f}.xlsx")
+            export_owner_report(data, version_path)
+            closure_id, version = create_closure(self.db, data, version_path)
+            self.refresh_all()
+            self.status_var.set(f"Отчёт зафиксирован: версия {version}, ID {closure_id}")
+        except Exception as exc:
+            messagebox.showerror("Закрытие периода", str(exc))
+
+    def send_owner_report(self):
+        try:
+            data = self.current_owner_data()
+            if data["is_group"]:
+                with self.db.connect() as conn:
+                    row = conn.execute("SELECT id FROM owners WHERE full_name = ?", (data["property"]["name"],)).fetchone()
+                owner_id = row["id"] if row else None
+                property_id = None
+            else:
+                prop = data["property"]
+                owner_id = prop["owner_id"]
+                property_id = prop["id"]
+            if not owner_id:
+                raise ValueError("Сначала заполните собственника и его контакты в справочнике")
+            with self.db.connect() as conn:
+                closure = conn.execute(
+                    """SELECT id FROM period_closures WHERE period_start = ? AND period_end = ?
+                       AND owner_id IS ? AND property_id IS ? AND superseded = 0 ORDER BY id DESC LIMIT 1""",
+                    (data["start"], data["end"], owner_id, property_id),
+                ).fetchone()
+            if not closure:
+                raise ValueError("Сначала нажмите «Зафиксировать версию»")
+            current = next((x for x in list_closures(self.db) if x["id"] == closure["id"]), None)
+            if current and current["changed_after_close"]:
+                raise ValueError("Данные изменились после фиксации. Создайте новую версию перед отправкой")
+            DeliveryDialog(self, closure["id"], self.db.get_owner(owner_id))
+        except Exception as exc:
+            messagebox.showerror("Отправка отчёта", str(exc))
+
+    def open_closure_report(self):
+        selected = self.closures_tree.selection()
+        if selected:
+            with self.db.connect() as conn:
+                row = conn.execute("SELECT report_path FROM period_closures WHERE id = ?", (int(selected[0]),)).fetchone()
+            if row and Path(row["report_path"]).exists():
+                os.startfile(row["report_path"])
+
+    def add_expense(self):
+        prop = self.selected_property(required=False)
+        start, _ = self.validate_period()
+        ExpenseDialog(self, self.db, self.properties, prop["id"] if prop else None, start)
+        self.refresh_all()
+
+    def edit_expense(self):
+        selected = self.expenses_tree.selection()
+        if not selected:
+            messagebox.showinfo("Расходы", "Выберите расход")
+            return
+        expense_id = int(selected[0])
+        item = next(x for x in self.db.list_expenses() if x["id"] == expense_id)
+        ExpenseDialog(self, self.db, self.properties, item["property_id"], self.from_var.get(), item)
+        self.refresh_all()
+
+    def delete_expense(self):
+        selected = self.expenses_tree.selection()
+        if not selected:
+            return
+        if messagebox.askyesno("Удаление", "Удалить выбранный расход из локальной базы?"):
+            self.db.delete_expense(int(selected[0]))
+            self.refresh_all()
+
+    def import_bank(self):
+        filename = filedialog.askopenfilename(
+            title="Банковская выписка", filetypes=[("Выписки", "*.csv *.xlsx"), ("Все файлы", "*.*")]
+        )
+        if not filename:
+            return
+        try:
+            imported, duplicates = import_statement(self.db, filename)
+            self.refresh_all()
+            messagebox.showinfo("Банк", f"Импортировано: {imported}; повторные строки: {duplicates}")
+        except Exception as exc:
+            messagebox.showerror("Банк", str(exc))
+
+    def rematch_bank(self):
+        rematch_transactions(self.db)
+        self.refresh_all()
+
+    def add_shared_expense(self):
+        start, end = self.validate_period()
+        SharedExpenseDialog(self, start, end)
+
+    def import_expenses(self):
+        try:
+            prop = self.selected_property()
+            filename = filedialog.askopenfilename(
+                title="Файл со листом «Учет»", filetypes=[("Excel", "*.xlsx")], initialdir=ROOT
+            )
+            if not filename:
+                return
+            imported, duplicates = import_owner_expenses(self.db, filename, prop["name"])
+            self.refresh_all()
+            messagebox.showinfo("Импорт", f"Добавлено: {imported}; уже были в базе: {duplicates}")
+        except Exception as exc:
+            messagebox.showerror("Импорт расходов", str(exc))
+
+    def edit_property(self):
+        try:
+            prop = self.selected_property()
+            PropertyDialog(self, self.db, prop)
+            self.reload_properties()
+            self.refresh_all()
+        except Exception as exc:
+            messagebox.showerror("Объект", str(exc))
+
+    def assign_owner(self):
+        OwnerAssignmentDialog(self, self.db)
+
+    def add_adjustment(self):
+        try:
+            prop = self.selected_property()
+            start, _ = self.validate_period()
+            AdjustmentDialog(self, self.db, prop["id"], start[:7])
+            self.refresh_all()
+        except Exception as exc:
+            messagebox.showerror("Корректировка", str(exc))
+
+    def delete_adjustment(self):
+        selected = self.adjustments_tree.selection()
+        if selected and messagebox.askyesno("Удаление", "Удалить выбранную корректировку?"):
+            self.db.delete_adjustment(int(selected[0]))
+            self.refresh_all()
+
+    def restore_selected_backup(self, backup_path):
+        database_path = self.db.path
+        safety_copy = restore_backup(database_path, backup_path)
+        self.db = Database(database_path)
+        self.reload_properties()
+        self.refresh_all()
+        self.status_var.set(f"База восстановлена. Страховочная копия: {safety_copy}")
+
+    def check_program_update(self):
+        self.status_var.set("Проверка новой версии на GitHub…")
+
+        def worker():
+            try:
+                update = check_latest_release(ROOT)
+                self.after(0, self.show_update_result, update)
+            except Exception as exc:
+                self.after(0, self.update_failed, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_update_result(self, update):
+        if not update["is_newer"]:
+            self.status_var.set(f"Установлена актуальная версия {__version__}")
+            messagebox.showinfo("Обновление", f"У вас актуальная версия {__version__}")
+            return
+        notes = update["notes"].strip()
+        text = (
+            f"Доступна версия {update['version']} (у вас {__version__}).\n\n"
+            f"{notes[:1500]}\n\nСкачать установщик и проверить контрольную сумму?"
+        )
+        if messagebox.askyesno("Обновление программы", text):
+            self.status_var.set("Скачивание обновления…")
+
+            def worker():
+                try:
+                    installer = download_update(ROOT, update)
+                    self.after(0, self.install_downloaded_update, installer)
+                except Exception as exc:
+                    self.after(0, self.update_failed, str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+    def install_downloaded_update(self, installer):
+        if messagebox.askyesno(
+            "Установка обновления",
+            "Файл скачан и проверен. Программа закроется, обновится и запустится снова. Продолжить?",
+        ):
+            launch_update(ROOT, installer)
+            self.destroy()
+        else:
+            self.status_var.set(f"Обновление скачано: {installer}")
+
+    def update_failed(self, error):
+        self.status_var.set("Обновление не выполнено")
+        messagebox.showerror("Обновление программы", error)
+
+    def open_settings(self):
+        SettingsDialog(self)
+
+
+class ModernTreeview(ttk.Treeview):
+    def insert(self, parent, index, **kwargs):
+        kwargs.setdefault("tags", ("even",) if len(self.get_children(parent)) % 2 else ())
+        if "values" in kwargs:
+            kwargs["values"] = [
+                value if column == 0 else f"│  {value}"
+                for column, value in enumerate(kwargs["values"])
+            ]
+        return super().insert(parent, index, **kwargs)
+
+    @staticmethod
+    def _sort_value(value):
+        text = str(value).strip().lstrip("│").strip()
+        if not text or text in ("—", "-"):
+            return None
+        for pattern in ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%d.%m.%Y"):
+            try:
+                parsed = datetime.strptime(text, pattern)
+                return 0, parsed.isoformat()
+            except ValueError:
+                pass
+        normalized = text.replace("₽", "").replace("%", "").replace(" ", "").replace(",", ".")
+        try:
+            return 1, float(normalized)
+        except ValueError:
+            return 2, text.casefold()
+
+    def sort_by(self, column):
+        if not hasattr(self, "_sort_state"):
+            self._sort_state = {}
+            self._heading_texts = {}
+        previous = self._sort_state.get(column) if getattr(self, "_last_sort_column", None) == column else None
+        reverse = previous == "asc"
+        items = list(self.get_children(""))
+        nonempty = []
+        empty = []
+        for item in items:
+            value = self._sort_value(self.set(item, column))
+            (empty if value is None else nonempty).append((value, item))
+        nonempty.sort(key=lambda pair: pair[0], reverse=reverse)
+        for index, (_, item) in enumerate(nonempty + empty):
+            self.move(item, "", index)
+        for name in self["columns"]:
+            if name not in self._heading_texts:
+                self._heading_texts[name] = self.heading(name, "text")
+            suffix = ""
+            if name == column:
+                suffix = "  ▼" if reverse else "  ▲"
+            self.heading(name, text=self._heading_texts[name] + suffix)
+        self._sort_state[column] = "desc" if reverse else "asc"
+        self._last_sort_column = column
+
+
+class DateEntry(ttk.Frame):
+    def __init__(self, parent, textvariable, on_select=None):
+        super().__init__(parent, style="Card.TFrame")
+        self.variable = textvariable
+        self.on_select = on_select
+        self.display = tk.StringVar()
+        self.button = ttk.Button(
+            self, textvariable=self.display, command=self.open_calendar,
+            style="Date.TButton", width=15,
+        )
+        self.button.pack()
+        self.variable.trace_add("write", lambda *args: self.update_text())
+        self.update_text()
+
+    def update_text(self):
+        try:
+            value = date.fromisoformat(self.variable.get())
+            self.display.set(f"{value:%d.%m.%Y}  ▾")
+        except ValueError:
+            self.display.set("Выберите дату")
+
+    def open_calendar(self):
+        CalendarPopup(self, self.variable, self.on_select)
+
+
+class DateRangeEntry(ttk.Frame):
+    SHORT_MONTHS = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+
+    def __init__(self, parent, start_variable, end_variable, on_select=None):
+        super().__init__(parent, style="Card.TFrame")
+        self.start_variable = start_variable
+        self.end_variable = end_variable
+        self.on_select = on_select
+        self.display = tk.StringVar()
+        self.button = ttk.Button(
+            self, textvariable=self.display, command=self.open_calendar,
+            style="Date.TButton", width=25,
+        )
+        self.button.pack()
+        self.start_variable.trace_add("write", lambda *args: self.update_text())
+        self.end_variable.trace_add("write", lambda *args: self.update_text())
+        self.update_text()
+
+    def format_date(self, value, include_year=True):
+        suffix = f" {value.year}" if include_year else ""
+        return f"{value.day} {self.SHORT_MONTHS[value.month - 1]}{suffix}"
+
+    def update_text(self):
+        try:
+            start = date.fromisoformat(self.start_variable.get())
+            end = date.fromisoformat(self.end_variable.get())
+            if start == end:
+                text = self.format_date(start)
+            elif start.year == end.year and start.month == end.month:
+                text = f"{start.day} – {self.format_date(end)}"
+            elif start.year == end.year:
+                text = f"{self.format_date(start, False)} – {self.format_date(end)}"
+            else:
+                text = f"{self.format_date(start)} – {self.format_date(end)}"
+            self.display.set(text + "  ▾")
+        except ValueError:
+            self.display.set("Выберите период")
+
+    def open_calendar(self):
+        DateRangePopup(self, self.start_variable, self.end_variable, self.on_select)
+
+
+class CalendarPopup(tk.Toplevel):
+    MONTHS = ("Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+              "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь")
+
+    def __init__(self, parent, variable, on_select):
+        super().__init__(parent)
+        self.variable = variable
+        self.on_select = on_select
+        current = date.fromisoformat(variable.get())
+        self.year = current.year
+        self.month = current.month
+        self.title("Выбор даты")
+        self.configure(bg="#FFFFFF")
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+        self.body = ttk.Frame(self, style="Card.TFrame", padding=12)
+        self.body.pack(fill="both", expand=True)
+        self.render()
+        self.update_idletasks()
+        x = parent.winfo_rootx()
+        y = parent.winfo_rooty() + parent.winfo_height() + 4
+        self.geometry(f"+{x}+{y}")
+
+    def render(self):
+        for child in self.body.winfo_children():
+            child.destroy()
+        header = ttk.Frame(self.body, style="Card.TFrame")
+        header.pack(fill="x", pady=(0, 10))
+        ttk.Button(header, text="‹", width=3, command=lambda: self.move(-1)).pack(side="left")
+        ttk.Label(header, text=f"{self.MONTHS[self.month - 1]} {self.year}",
+                  style="CalendarTitle.TLabel", anchor="center").pack(side="left", fill="x", expand=True)
+        ttk.Button(header, text="›", width=3, command=lambda: self.move(1)).pack(side="right")
+        weekdays = ttk.Frame(self.body, style="Card.TFrame")
+        weekdays.pack()
+        for column, name in enumerate(("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")):
+            ttk.Label(weekdays, text=name, style="CalendarWeekday.TLabel", width=5,
+                      anchor="center").grid(row=0, column=column)
+        selected = self.variable.get()
+        grid = ttk.Frame(self.body, style="Card.TFrame")
+        grid.pack()
+        weeks = calendar_module.Calendar(firstweekday=0).monthdayscalendar(self.year, self.month)
+        for row, week in enumerate(weeks):
+            for column, day in enumerate(week):
+                if not day:
+                    ttk.Label(grid, text="", width=5).grid(row=row, column=column)
+                    continue
+                value = date(self.year, self.month, day).isoformat()
+                is_selected = value == selected
+                button = tk.Button(
+                    grid, text=str(day), width=4, relief="flat", cursor="hand2",
+                    bg="#2563EB" if is_selected else "#FFFFFF",
+                    fg="#FFFFFF" if is_selected else "#1F2937",
+                    activebackground="#DBEAFE", activeforeground="#1E3A8A",
+                    font=("Segoe UI", 10), command=lambda v=value: self.select(v),
+                )
+                button.grid(row=row, column=column, padx=2, pady=2, sticky="nsew")
+        ttk.Button(self.body, text="Сегодня", command=self.select_today).pack(pady=(10, 0))
+
+    def move(self, offset):
+        self.month += offset
+        if self.month == 0:
+            self.month = 12
+            self.year -= 1
+        elif self.month == 13:
+            self.month = 1
+            self.year += 1
+        self.render()
+
+    def select(self, value):
+        self.variable.set(value)
+        if self.on_select:
+            self.on_select()
+        self.destroy()
+
+    def select_today(self):
+        self.select(date.today().isoformat())
+
+
+class DateRangePopup(tk.Toplevel):
+    def __init__(self, parent, start_variable, end_variable, on_select):
+        super().__init__(parent)
+        self.start_variable = start_variable
+        self.end_variable = end_variable
+        self.on_select = on_select
+        self.draft_start = date.fromisoformat(start_variable.get())
+        self.draft_end = date.fromisoformat(end_variable.get())
+        self.visible_start = self.draft_start.replace(day=1)
+        self.selecting_second = False
+        self.title("Выбор периода")
+        self.configure(bg="#FFFFFF")
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+        self.body = ttk.Frame(self, style="Card.TFrame", padding=14)
+        self.body.pack(fill="both", expand=True)
+        self.render()
+        self.update_idletasks()
+        x = max(10, parent.winfo_rootx() - 300)
+        y = parent.winfo_rooty() + parent.winfo_height() + 5
+        self.geometry(f"+{x}+{y}")
+
+    @staticmethod
+    def shift_month(value, offset):
+        month_index = value.year * 12 + value.month - 1 + offset
+        return date(month_index // 12, month_index % 12 + 1, 1)
+
+    def render(self):
+        for child in self.body.winfo_children():
+            child.destroy()
+        presets = ttk.Frame(self.body, style="Card.TFrame")
+        presets.pack(fill="x", pady=(0, 12))
+        today = date.today()
+        items = [
+            ("Эта неделя", "this_week"), ("Прошлая неделя", "previous_week"),
+            ("Этот месяц", "this_month"), ("Прошлый месяц", "previous_month"),
+            ("Последние 3 месяца", "three_months"), (f"{today.year} год", "this_year"),
+            (f"{today.year - 1} год", "previous_year"),
+        ]
+        for column, (label, key) in enumerate(items):
+            ttk.Button(presets, text=label, command=lambda k=key: self.apply_preset(k)).grid(
+                row=0, column=column, padx=2, sticky="ew"
+            )
+        navigation = ttk.Frame(self.body, style="Card.TFrame")
+        navigation.pack(fill="x")
+        ttk.Button(navigation, text="←", width=3, command=lambda: self.move(-1)).pack(side="left")
+        ttk.Button(navigation, text="→", width=3, command=lambda: self.move(1)).pack(side="right")
+        months = ttk.Frame(self.body, style="Card.TFrame")
+        months.pack(fill="x")
+        for offset in range(3):
+            month = self.shift_month(self.visible_start, offset)
+            month_frame = ttk.Frame(months, style="Card.TFrame", padding=12)
+            month_frame.pack(side="left", fill="both", expand=True)
+            self.render_month(month_frame, month)
+        footer = ttk.Frame(self.body, style="Card.TFrame")
+        footer.pack(fill="x", pady=(12, 0))
+        days = (self.draft_end - self.draft_start).days + 1
+        day_word = "день" if days == 1 else "дня" if 2 <= days % 10 <= 4 and not 12 <= days <= 14 else "дней"
+        text = f"{self.draft_start:%d.%m.%Y}  —  {self.draft_end:%d.%m.%Y}   ·   {days} {day_word}"
+        ttk.Label(footer, text=text, style="CalendarTitle.TLabel").pack(side="left")
+        ttk.Button(footer, text="Применить", style="Accent.TButton", command=self.apply).pack(side="right")
+
+    def render_month(self, parent, month):
+        ttk.Label(parent, text=f"{CalendarPopup.MONTHS[month.month - 1]} {month.year}",
+                  style="CalendarTitle.TLabel", anchor="center").pack(pady=(0, 10))
+        grid = ttk.Frame(parent, style="Card.TFrame")
+        grid.pack()
+        for column, name in enumerate(("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")):
+            ttk.Label(grid, text=name, style="CalendarWeekday.TLabel", width=5,
+                      anchor="center").grid(row=0, column=column)
+        weeks = calendar_module.Calendar(firstweekday=0).monthdayscalendar(month.year, month.month)
+        for row, week in enumerate(weeks, 1):
+            for column, day in enumerate(week):
+                if not day:
+                    ttk.Label(grid, text="", width=5).grid(row=row, column=column)
+                    continue
+                value = date(month.year, month.month, day)
+                in_range = self.draft_start <= value <= self.draft_end
+                endpoint = value == self.draft_start or value == self.draft_end
+                background = "#2563EB" if endpoint else "#DBEAFE" if in_range else "#FFFFFF"
+                foreground = "#FFFFFF" if endpoint else "#1E3A8A" if in_range else "#1F2937"
+                tk.Button(
+                    grid, text=str(day), width=4, relief="flat", cursor="hand2",
+                    bg=background, fg=foreground, activebackground="#BFDBFE",
+                    activeforeground="#1E3A8A", font=("Segoe UI", 10),
+                    command=lambda v=value: self.select_day(v),
+                ).grid(row=row, column=column, padx=1, pady=1, sticky="nsew")
+
+    def select_day(self, value):
+        if not self.selecting_second:
+            self.draft_start = self.draft_end = value
+            self.selecting_second = True
+        else:
+            self.draft_start, self.draft_end = sorted((self.draft_start, value))
+            self.selecting_second = False
+        self.render()
+
+    def move(self, offset):
+        self.visible_start = self.shift_month(self.visible_start, offset)
+        self.render()
+
+    def apply_preset(self, key):
+        today = date.today()
+        this_month_start, this_month_end = period_bounds(today.strftime("%Y-%m"))
+        if key == "this_week":
+            start = today - timedelta(days=today.weekday())
+            end = start + timedelta(days=6)
+        elif key == "previous_week":
+            end = today - timedelta(days=today.weekday() + 1)
+            start = end - timedelta(days=6)
+        elif key == "this_month":
+            start, end = this_month_start, this_month_end
+        elif key == "previous_month":
+            previous_end = this_month_start - timedelta(days=1)
+            start, end = period_bounds(previous_end.strftime("%Y-%m"))
+        elif key == "three_months":
+            start = self.shift_month(this_month_start, -2)
+            end = today
+        elif key == "this_year":
+            start, end = date(today.year, 1, 1), date(today.year, 12, 31)
+        else:
+            start, end = date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)
+        self.draft_start, self.draft_end = start, end
+        self.visible_start = start.replace(day=1)
+        self.selecting_second = False
+        self.render()
+
+    def apply(self):
+        self.start_variable.set(self.draft_start.isoformat())
+        self.end_variable.set(self.draft_end.isoformat())
+        if self.on_select:
+            self.on_select()
+        self.destroy()
+
+
+class Modal(tk.Toplevel):
+    def __init__(self, parent, title):
+        super().__init__(parent)
+        self.title(title)
+        self.transient(parent)
+        self.grab_set()
+        self.resizable(False, False)
+        self.body = ttk.Frame(self, padding=14)
+        self.body.pack(fill="both", expand=True)
+
+    def field(self, row, label, value="", show=None):
+        ttk.Label(self.body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
+        variable = tk.StringVar(value=str(value))
+        entry = ttk.Entry(self.body, textvariable=variable, width=42, show=show)
+        entry.grid(row=row, column=1, sticky="ew", pady=5)
+        return variable
+
+
+class SettingsDialog(Modal):
+    def __init__(self, parent):
+        super().__init__(parent, "Доступ к RealtyCalendar")
+        try:
+            username, _ = load_credentials(CREDENTIALS_PATH)
+        except Exception:
+            username = ""
+        self.username = self.field(0, "Логин", username)
+        self.password = self.field(1, "Пароль", "", "*")
+        ttk.Label(self.body, text="Пароль шифруется средствами Windows и доступен только текущему пользователю.",
+                  wraplength=420).grid(row=2, column=0, columnspan=2, pady=8)
+        ttk.Button(self.body, text="Сохранить", command=self.save).grid(row=3, column=1, sticky="e")
+        ttk.Button(self.body, text="Резервные копии и восстановление",
+                   command=lambda: BackupManagerDialog(self.master)).grid(
+            row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0)
+        )
+        ttk.Button(self.body, text="Проверить обновление программы",
+                   command=self.master.check_program_update).grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+        )
+        ttk.Label(self.body, text=f"Текущая версия: {__version__}").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+
+    def save(self):
+        try:
+            save_credentials(CREDENTIALS_PATH, self.username.get(), self.password.get())
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Настройки", str(exc), parent=self)
+
+
+class PaymentDialog(Modal):
+    def __init__(self, parent, db, item):
+        super().__init__(parent, "Платёж и стоимость брони — локально")
+        self.db = db
+        self.item = item
+        self.booking = db.get_booking(item["booking_id"]) if item["booking_id"] else None
+        self._updating = False
+        ttk.Label(self.body, text=f"ID брони: {item['booking_id'] or '—'}").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=5
+        )
+
+        booking_frame = ttk.LabelFrame(self.body, text="Стоимость брони", padding=10)
+        booking_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=6)
+        self.booking_entries = []
+        if self.booking:
+            checkin = date.fromisoformat(self.booking["checkin"])
+            checkout = date.fromisoformat(self.booking["checkout"])
+            self.date_nights = (checkout - checkin).days
+            self.nights = self.booking["actual_nights"]
+            if self.nights is None:
+                self.nights = self.date_nights
+            self.additional = self.booking["additional_amount"]
+            lodging = self.booking["gross_amount"] - self.additional
+            price = lodging / self.nights if self.nights else 0
+            dates_text = f"Заезд {checkin:%d.%m.%Y}; выезд {checkout:%d.%m.%Y}; между датами суток: {self.date_nights}"
+        else:
+            self.date_nights = self.nights = 0
+            self.additional = 0
+            lodging = price = 0
+            dates_text = "Бронь не найдена. Синхронизируйте выбранный период."
+        ttk.Label(booking_frame, text=dates_text).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        self.price = self._booking_field(booking_frame, 1, "Цена за сутки", f"{price:.2f}")
+        self.total_title = tk.StringVar(value=f"Стоимость за {self.nights} суток")
+        self.total = self._booking_field(booking_frame, 2, self.total_title, f"{lodging:.2f}")
+        self.actual_nights = self._booking_field(
+            booking_frame, 3, "Фактически суток", str(self.nights)
+        )
+        self.commission = self._booking_field(
+            booking_frame, 4, "Комиссия площадки", f"{self.booking['platform_commission'] if self.booking else 0:.2f}"
+        )
+        ttk.Label(booking_frame, text="Причина корректировки").grid(row=5, column=0, sticky="w", pady=4)
+        self.correction_reason = tk.StringVar(value=self.booking["correction_reason"] if self.booking else "")
+        reason_box = ttk.Combobox(
+            booking_frame, textvariable=self.correction_reason, state="readonly",
+            values=("", "незаезд", "ранний выезд", "частичный возврат", "другое"),
+        )
+        reason_box.grid(row=5, column=1, sticky="ew", pady=4)
+        if not self.booking:
+            reason_box.configure(state="disabled")
+        ttk.Label(booking_frame, text=f"Допуслуги: {fmt_money(self.additional)} ₽").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=4
+        )
+        self.net_var = tk.StringVar()
+        ttk.Label(booking_frame, textvariable=self.net_var, font=("Segoe UI", 10, "bold")).grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=4
+        )
+        self.price.trace_add("write", lambda *args: self._recalculate("price"))
+        self.total.trace_add("write", lambda *args: self._recalculate("total"))
+        self.actual_nights.trace_add("write", lambda *args: self._recalculate("nights"))
+        self.commission.trace_add("write", lambda *args: self._update_net())
+        reason_box.bind("<<ComboboxSelected>>", lambda event: self._reason_changed())
+        self._update_net()
+        self.expected_advance = self._booking_field(
+            booking_frame, 8, "Ожидаемый аванс",
+            f"{self.booking['expected_advance_amount'] if self.booking else 0:.2f}",
+        )
+        ttk.Label(booking_frame, text="Ожидаемая дата аванса").grid(row=9, column=0, sticky="w", pady=4)
+        advance_date = (
+            self.booking["expected_advance_date"] or self.booking["checkin"]
+            if self.booking else date.today().isoformat()
+        )
+        self.expected_advance_date = tk.StringVar(value=advance_date)
+        DateEntry(booking_frame, self.expected_advance_date).grid(row=9, column=1, sticky="w", pady=4)
+        advance = db.advance_info(item["booking_id"]) if self.booking else None
+        self.advance_status_var = tk.StringVar(value=(
+            f"Аванс: {advance['status']}; получено {fmt_money(advance['received'])} ₽; "
+            f"разница {fmt_money(advance['difference'])} ₽" if advance else ""
+        ))
+        ttk.Label(booking_frame, textvariable=self.advance_status_var).grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=4
+        )
+        self.deposit = self._booking_field(
+            booking_frame, 11, "Залог (не доход)", f"{self.booking['deposit_amount'] if self.booking else 0:.2f}"
+        )
+        state = financial_state(db, item["booking_id"]) if self.booking else None
+        ttk.Label(booking_frame, text=(
+            f"Состояние: {state['status']}; долг {fmt_money(state['debt'])} ₽; "
+            f"переплата {fmt_money(state['overpayment'])} ₽" if state else ""
+        )).grid(row=12, column=0, columnspan=2, sticky="w", pady=4)
+
+        self.paid_at = self.field(2, "Дата и время платежа", item["paid_at"][:19])
+        self.amount = self.field(3, "Сумма платежа по сайту", item["amount"])
+        self.net_amount = self.field(4, "Чистый доход (авто)", item["net_amount"])
+        self.payment_commission = self.field(5, "Комиссия платежа (авто)", item["commission_amount"])
+        self.invoice = self.field(6, "Счёт", item["invoice_name"])
+        self.guest = self.field(7, "Гость", item["guest_name"])
+        self.phone = self.field(8, "Телефон гостя", item["guest_phone"])
+        self.comment = self.field(9, "Комментарий", item["comment"])
+        self.reviewed = tk.BooleanVar(value=bool(item["reviewed"]))
+        ttk.Checkbutton(self.body, text="Проведено", variable=self.reviewed).grid(
+            row=10, column=1, sticky="w", pady=6
+        )
+        ttk.Label(self.body, text="Изменения не отправляются в RealtyCalendar и сохраняются при синхронизации.",
+                  wraplength=470).grid(row=11, column=0, columnspan=2, pady=6)
+        ttk.Button(self.body, text="Сохранить", command=self.save).grid(row=12, column=1, sticky="e", pady=6)
+        self._payment_updating = False
+        self.amount.trace_add("write", lambda *args: self._recalculate_payment("amount"))
+        self.payment_commission.trace_add("write", lambda *args: self._recalculate_payment("commission"))
+        self.net_amount.trace_add("write", lambda *args: self._recalculate_payment("net"))
+
+    def _booking_field(self, frame, row, label, value):
+        label_options = {"textvariable": label} if isinstance(label, tk.Variable) else {"text": label}
+        ttk.Label(frame, **label_options).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=4)
+        variable = tk.StringVar(value=value)
+        entry = ttk.Entry(frame, textvariable=variable, width=24)
+        entry.grid(row=row, column=1, sticky="ew", pady=4)
+        if not self.booking:
+            entry.configure(state="disabled")
+        return variable
+
+    @staticmethod
+    def _number(variable):
+        text = variable.get().strip().replace(" ", "").replace(",", ".")
+        return float(text) if text else 0.0
+
+    def _recalculate(self, source):
+        if self._updating or not self.booking:
+            return
+        try:
+            self._updating = True
+            if source == "nights":
+                self.nights = int(self._number(self.actual_nights))
+                self.total_title.set(f"Стоимость за {self.nights} суток")
+                total = self._number(self.price) * self.nights
+                self.total.set(f"{total:.2f}")
+            elif source == "price":
+                total = self._number(self.price) * self.nights
+                self.total.set(f"{total:.2f}")
+            else:
+                total = self._number(self.total)
+                if self.nights:
+                    self.price.set(f"{total / self.nights:.2f}")
+            self._update_net()
+        except ValueError:
+            pass
+        finally:
+            self._updating = False
+
+    def _reason_changed(self):
+        if self.correction_reason.get() == "незаезд":
+            self.actual_nights.set("0")
+        elif not self.correction_reason.get():
+            self.actual_nights.set(str(self.date_nights))
+
+    def _update_net(self):
+        try:
+            total = self._number(self.total) + self.additional - self._number(self.commission)
+            self.net_var.set(f"Доход без комиссии площадки: {fmt_money(total)} ₽")
+        except ValueError:
+            self.net_var.set("Проверьте числовые поля")
+
+    def _recalculate_payment(self, source):
+        if self._payment_updating:
+            return
+        try:
+            self._payment_updating = True
+            amount = self._number(self.amount)
+            if source == "commission":
+                self.net_amount.set(f"{amount - self._number(self.payment_commission):.2f}")
+            elif source == "net":
+                self.payment_commission.set(f"{amount - self._number(self.net_amount):.2f}")
+            else:
+                self.net_amount.set(f"{amount - self._number(self.payment_commission):.2f}")
+        except ValueError:
+            pass
+        finally:
+            self._payment_updating = False
+
+    def save(self):
+        try:
+            payment_amount = self._number(self.amount)
+            net_amount = self._number(self.net_amount)
+            datetime.fromisoformat(self.paid_at.get().strip())
+            if self.booking:
+                lodging_total = self._number(self.total)
+                commission = self._number(self.commission)
+                reason = self.correction_reason.get()
+                actual_nights = int(self._number(self.actual_nights)) if reason else None
+                self.db.update_booking_financials(
+                    self.booking["id"], lodging_total, commission, reason, actual_nights
+                )
+                expected_advance = self._number(self.expected_advance)
+                expected_date = self.expected_advance_date.get()
+                current_advance_date = self.booking["expected_advance_date"] or self.booking["checkin"]
+                if (expected_advance != self.booking["expected_advance_amount"]
+                        or expected_date != current_advance_date):
+                    self.db.update_booking_advance(
+                        self.booking["id"], expected_advance, expected_date,
+                    )
+                deposit = self._number(self.deposit)
+                if deposit != self.booking["deposit_amount"]:
+                    self.db.update_booking_deposit(self.booking["id"], deposit)
+            self.db.update_payment(
+                self.item["fingerprint"], self.paid_at.get(), payment_amount, self.invoice.get(),
+                self.guest.get(), self.phone.get(), self.comment.get(), self.reviewed.get(), net_amount,
+            )
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Платёж", str(exc), parent=self)
+
+
+class ExpenseDialog(Modal):
+    def __init__(self, parent, db, properties, property_id, default_date, item=None):
+        super().__init__(parent, "Расход")
+        self.db = db
+        self.item = item
+        self.property_names = [x["name"] for x in properties]
+        current = db.get_property(item["property_id"] if item else property_id) if (item or property_id) else None
+        ttk.Label(self.body, text="Объект").grid(row=0, column=0, sticky="w", pady=5)
+        self.property = tk.StringVar(value=current["name"] if current else "")
+        self.property_box = ttk.Combobox(self.body, textvariable=self.property, values=self.property_names,
+                                         state="readonly", width=40)
+        self.property_box.grid(row=0, column=1, pady=5)
+        expense_date = item["expense_date"] if item else default_date
+        self.date = self.field(1, "Дата (ГГГГ-ММ-ДД)", expense_date)
+        self.amount = self.field(2, "Сумма", item["amount"] if item else "")
+        self.category = self.field(3, "Категория", item["category"] if item else "")
+        self.comment = self.field(4, "Комментарий", item["comment"] if item else "")
+        with db.connect() as conn:
+            self.templates = conn.execute("SELECT * FROM expense_templates WHERE active = 1 ORDER BY name").fetchall()
+        self.template_var = tk.StringVar(value="Выберите шаблон")
+        template_box = ttk.Combobox(
+            self.body, textvariable=self.template_var, state="readonly",
+            values=[row["name"] for row in self.templates], width=38,
+        )
+        template_box.grid(row=5, column=1, sticky="ew", pady=5)
+        template_box.bind("<<ComboboxSelected>>", lambda event: self.apply_template())
+        ttk.Label(self.body, text="Шаблон").grid(row=5, column=0, sticky="w")
+        ttk.Button(self.body, text="Сохранить", command=self.save).grid(row=6, column=1, sticky="e", pady=8)
+
+    def apply_template(self):
+        template = next((row for row in self.templates if row["name"] == self.template_var.get()), None)
+        if template:
+            self.category.set(template["category"])
+            self.amount.set(str(template["amount"]))
+            self.comment.set(template["comment"])
+
+    def save(self):
+        try:
+            prop = next(x for x in self.db.list_properties() if x["name"] == self.property.get())
+            datetime.strptime(self.date.get(), "%Y-%m-%d")
+            amount = float(self.amount.get().replace(" ", "").replace(",", "."))
+            if self.item:
+                self.db.update_expense(self.item["id"], self.date.get(), amount,
+                                       self.category.get(), self.comment.get())
+            else:
+                self.db.add_expense(prop["id"], self.date.get(), amount,
+                                    self.category.get(), self.comment.get())
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Расход", str(exc), parent=self)
+
+
+class OwnerDialog(Modal):
+    def __init__(self, parent, db, owner=None):
+        super().__init__(parent, "Контакты собственника")
+        self.parent = parent
+        self.db = db
+        self.owner = owner or {}
+        self.full_name = self.field(0, "ФИО *", self.owner.get("full_name", ""))
+        self.phone = self.field(1, "Телефон", self.owner.get("phone", ""))
+        self.email = self.field(2, "Электронная почта", self.owner.get("email", ""))
+        self.telegram = self.field(3, "Telegram (@username)", self.owner.get("telegram", ""))
+        self.notes = self.field(4, "Примечание", self.owner.get("notes", ""))
+        ttk.Label(self.body, text="Контакты хранятся только в локальной базе").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=8
+        )
+        ttk.Button(self.body, text="Сохранить", style="Accent.TButton", command=self.save).grid(
+            row=6, column=1, sticky="e", pady=6
+        )
+
+    def save(self):
+        try:
+            self.db.save_owner(
+                self.full_name.get(), self.phone.get(), self.email.get(), self.telegram.get(),
+                self.notes.get(), self.owner.get("id"),
+            )
+            self.parent.reload_properties()
+            self.parent.refresh_all()
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Собственник", str(exc), parent=self)
+
+
+class OwnerAssignmentDialog(Modal):
+    def __init__(self, parent, db):
+        super().__init__(parent, "Назначение объектов собственнику")
+        self.parent = parent
+        self.db = db
+        self.properties = db.list_properties(active_only=True)
+        ttk.Label(self.body, text="Собственник").grid(row=0, column=0, sticky="w", pady=6)
+        self.owner = tk.StringVar(value=parent.selected_owner() or "")
+        ttk.Combobox(self.body, textvariable=self.owner, values=db.list_owners(), width=38).grid(
+            row=0, column=1, sticky="ew", pady=6
+        )
+        ttk.Label(self.body, text="Выберите один или несколько объектов").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=6
+        )
+        self.listbox = tk.Listbox(self.body, selectmode="extended", width=58, height=14,
+                                  font=("Segoe UI", 10), relief="flat", bg="#FFFFFF")
+        self.listbox.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        for prop in self.properties:
+            suffix = f" — {prop['owner_name']}" if prop["owner_name"] else ""
+            self.listbox.insert("end", f"{prop['name']}{suffix}")
+        ttk.Button(self.body, text="Сохранить", command=self.save).grid(
+            row=3, column=1, sticky="e", pady=10
+        )
+
+    def save(self):
+        try:
+            selected = self.listbox.curselection()
+            if not selected:
+                raise ValueError("Выберите объекты")
+            self.db.assign_owner([self.properties[index]["id"] for index in selected], self.owner.get())
+            self.parent.reload_properties()
+            self.parent.refresh_all()
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Собственник", str(exc), parent=self)
+
+
+class PropertyDialog(Modal):
+    def __init__(self, parent, db, prop):
+        super().__init__(parent, "Настройки отчёта собственнику")
+        self.db = db
+        self.prop = prop
+        self.owner = self.field(0, "Собственник", prop["owner_name"])
+        self.short_name = self.field(1, "Короткое название", prop["short_name"])
+        self.manager = self.field(2, "Управление, %", prop["manager_percent"])
+        self.owner_percent = self.field(3, "Собственнику, %", prop["owner_percent"])
+        self.recurring = self.field(4, "Ежемесячная доплата/удержание", prop["monthly_owner_adjustment"])
+        self.comment = self.field(5, "Комментарий к корректировке", prop["monthly_adjustment_comment"])
+        ttk.Button(self.body, text="Сохранить", command=self.save).grid(row=6, column=1, sticky="e", pady=8)
+
+    def save(self):
+        try:
+            self.db.save_property_settings(
+                self.prop["id"], self.owner.get(), self.manager.get(), self.owner_percent.get(),
+                self.recurring.get().replace(",", "."), self.comment.get(), self.short_name.get(),
+            )
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Объект", str(exc), parent=self)
+
+
+class AdjustmentDialog(Modal):
+    def __init__(self, parent, db, property_id, month):
+        super().__init__(parent, "Корректировка отчёта")
+        self.db = db
+        self.property_id = property_id
+        self.month = month
+        self.amount = self.field(0, "Сумма (+ или −)")
+        self.comment = self.field(1, "Комментарий")
+        ttk.Button(self.body, text="Сохранить", command=self.save).grid(row=2, column=1, sticky="e", pady=8)
+
+    def save(self):
+        try:
+            amount = float(self.amount.get().replace(" ", "").replace(",", "."))
+            self.db.add_adjustment(self.property_id, self.month, amount, self.comment.get())
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Корректировка", str(exc), parent=self)
+
+
+def main():
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
