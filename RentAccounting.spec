@@ -2,7 +2,7 @@ a = Analysis(
     ["rent_accounting.pyw"],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[("update_config.json", ".")],
     hiddenimports=["openpyxl", "requests", "sqlite3", "tkinter"],
     hookspath=[],
     hooksconfig={},

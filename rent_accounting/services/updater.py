@@ -27,6 +27,8 @@ def repository(config):
 
 def check_for_updates(root):
     config_path = Path(root) / "update_config.json"
+    if not config_path.exists() and getattr(sys, "frozen", False):
+        config_path = Path(sys._MEIPASS) / "update_config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     repo = repository(config)
     response = requests.get(
