@@ -135,6 +135,7 @@ class Database:
                     status TEXT,
                     is_deleted INTEGER NOT NULL DEFAULT 0,
                     local_deleted INTEGER NOT NULL DEFAULT 0,
+                    is_unread INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT,
                     updated_at TEXT,
                     checkin TEXT NOT NULL,
@@ -198,6 +199,7 @@ class Database:
                     canceled INTEGER NOT NULL DEFAULT 0,
                     deleted INTEGER NOT NULL DEFAULT 0,
                     local_deleted INTEGER NOT NULL DEFAULT 0,
+                    is_unread INTEGER NOT NULL DEFAULT 0,
                     reviewed INTEGER NOT NULL DEFAULT 0,
                     reviewed_at TEXT,
                     edited INTEGER NOT NULL DEFAULT 0,
@@ -353,6 +355,7 @@ class Database:
             for name, definition in (
                 ("additional_amount", "REAL NOT NULL DEFAULT 0"),
                 ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_unread", "INTEGER NOT NULL DEFAULT 0"),
                 ("responsible", "TEXT DEFAULT ''"),
                 ("edited", "INTEGER NOT NULL DEFAULT 0"),
                 ("edited_at", "TEXT"),
@@ -383,6 +386,7 @@ class Database:
                 ("edited", "INTEGER NOT NULL DEFAULT 0"),
                 ("edited_at", "TEXT"),
                 ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_unread", "INTEGER NOT NULL DEFAULT 0"),
                 ("commission_amount", "REAL NOT NULL DEFAULT 0"),
                 ("net_amount", "REAL NOT NULL DEFAULT 0"),
                 ("net_edited", "INTEGER NOT NULL DEFAULT 0"),
@@ -650,6 +654,7 @@ class Database:
             needs_review = bool(
                 existing and existing["edited"] and (changes or existing["needs_review"])
             )
+            unread = 1 if not existing or changes else existing["is_unread"]
             conn.execute(
                 """INSERT INTO bookings(
                        id, property_id, property_name, status, is_deleted, created_at, updated_at,
@@ -657,8 +662,8 @@ class Database:
                        paid_amount, balance, source, guest_name, guest_phone, manager, notes,
                        list_hash, detail_synced_at, site_gross_amount, site_additional_amount,
                        site_platform_commission, site_net_amount, needs_review, change_details,
-                       last_seen_at, raw_json
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       is_unread, last_seen_at, raw_json
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                        property_id = excluded.property_id, property_name = excluded.property_name,
                        status = excluded.status, is_deleted = excluded.is_deleted,
@@ -678,6 +683,7 @@ class Database:
                        site_platform_commission = excluded.site_platform_commission,
                        site_net_amount = excluded.site_net_amount,
                        needs_review = excluded.needs_review, change_details = excluded.change_details,
+                       is_unread = excluded.is_unread,
                        last_seen_at = excluded.last_seen_at, raw_json = excluded.raw_json""",
                 (
                     booking_id, property_id, property_name, item.get("status") or detail.get("status"),
@@ -687,7 +693,7 @@ class Database:
                     guest.get("fio") or guest.get("name") or "", phone or "", item.get("manager_name") or "",
                     detail.get("notes") or item.get("comment") or "", list_hash, synced_at,
                     gross, additional, commission, money(gross - commission), int(needs_review),
-                    change_details, synced_at, raw,
+                    change_details, int(unread), synced_at, raw,
                 ),
             )
             if changes and (not existing or existing["change_details"] != change_details):
@@ -864,6 +870,19 @@ class Database:
         ])
         return hashlib.sha256(base.encode("utf-8")).hexdigest()
 
+    def payment_change_state(self, item, occurrence=0):
+        event = item.get("event_calendar") or {}
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT raw_json FROM payments WHERE booking_id = ?
+                   AND json_extract(raw_json, '$.paid_at') = ? ORDER BY fingerprint""",
+                (event.get("id"), item.get("paid_at")),
+            ).fetchall()
+        if not rows:
+            return "new"
+        row = rows[min(occurrence, len(rows) - 1)]
+        return "unchanged" if row["raw_json"] == canonical_json(item) else "changed"
+
     def upsert_payment(self, item, occurrence, synced_at):
         event = item.get("event_calendar") or {}
         invoice = item.get("invoice") or {}
@@ -878,11 +897,15 @@ class Database:
             ).fetchall()
             if natural_rows:
                 fingerprint = natural_rows[min(occurrence, len(natural_rows) - 1)]["fingerprint"]
+            existing = conn.execute(
+                "SELECT raw_json, is_unread FROM payments WHERE fingerprint = ?", (fingerprint,)
+            ).fetchone()
+            unread = 1 if not existing or existing["raw_json"] != canonical_json(item) else existing["is_unread"]
             conn.execute(
                 """INSERT INTO payments(
                        fingerprint, booking_id, paid_at, property_name, amount, invoice_id, invoice_name,
-                       comment, user_name, guest_name, guest_phone, canceled, deleted, last_seen_at, raw_json
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       comment, user_name, guest_name, guest_phone, canceled, deleted, is_unread, last_seen_at, raw_json
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(fingerprint) DO UPDATE SET
                        booking_id = excluded.booking_id,
                        paid_at = CASE WHEN payments.edited = 1 THEN payments.paid_at ELSE excluded.paid_at END,
@@ -895,13 +918,15 @@ class Database:
                        guest_name = CASE WHEN payments.edited = 1 THEN payments.guest_name ELSE excluded.guest_name END,
                        guest_phone = CASE WHEN payments.edited = 1 THEN payments.guest_phone ELSE excluded.guest_phone END,
                        canceled = excluded.canceled, deleted = excluded.deleted,
+                       is_unread = CASE WHEN payments.raw_json = excluded.raw_json
+                                        THEN payments.is_unread ELSE 1 END,
                        last_seen_at = excluded.last_seen_at, raw_json = excluded.raw_json""",
                 (
                     fingerprint, event.get("id"), item.get("paid_at"), event.get("address") or "",
                     money(item.get("amount")), invoice.get("id"), invoice.get("title") or "",
                     item.get("comment") or "", user.get("name") or "", guest.get("fio") or "",
                     guest.get("phone") or "", int(bool(event.get("canceled"))),
-                    int(bool(event.get("deleted"))), synced_at, canonical_json(item),
+                    int(bool(event.get("deleted"))), int(unread), synced_at, canonical_json(item),
                 ),
             )
 
@@ -1087,6 +1112,15 @@ class Database:
                         "UPDATE expenses SET is_deleted = 1, last_seen_at = ?, updated_at = ? WHERE id = ?",
                         (synced_at, synced_at, row["id"]),
                     )
+
+    def mark_read(self, record_type, record_ids):
+        mapping = {"payment": ("payments", "fingerprint"), "booking": ("bookings", "id")}
+        table, key = mapping[record_type]
+        with self.connect() as conn:
+            conn.executemany(
+                f"UPDATE {table} SET is_unread = 0 WHERE {key} = ?",
+                [(record_id,) for record_id in record_ids],
+            )
 
     def set_local_deleted(self, record_type, record_id, deleted):
         mapping = {

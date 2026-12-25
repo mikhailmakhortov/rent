@@ -27,7 +27,8 @@ from .services.report_batch import (
     fix_owner_reports, generate_owner_reports, owner_batch_rows, send_owner_reports,
 )
 from .services.updater import check_for_updates as check_latest_release, download_update, launch_update
-from .site import sync
+from .services.watch import check_site_changes
+from .site import RealtyCalendarReadOnly, default_period, sync
 from . import __version__
 
 ROOT = (
@@ -98,6 +99,8 @@ class App(tk.Tk):
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Локальная база готова")
         self.last_sync_error = ""
+        self.watch_running = False
+        self.watch_snooze_until = None
         self.navigation_history = []
         self.tooltip = None
         self.tooltip_row = None
@@ -115,6 +118,7 @@ class App(tk.Tk):
         ensure_windows_scheduler()
         self.after(1500, self.sync_if_stale)
         self.after(2500, self.auto_update_at_startup)
+        self.after(15000, self.background_watch)
         self.after(6 * 60 * 60 * 1000, self.periodic_sync)
 
     def _configure_styles(self):
@@ -278,6 +282,7 @@ class App(tk.Tk):
         ttk.Label(frame, text="Суммы распределяются по ночам выбранного периода. Аванс: ожидание / получено / разница.",
                   foreground="#475569").pack(anchor="w", pady=(0, 5))
         ttk.Button(frame, text="Удалить / вернуть выбранные", command=self.toggle_bookings_deleted).pack(anchor="e", pady=4)
+        ttk.Button(frame, text="Прочитано", command=lambda: self.mark_selected_read(self.bookings_tree, "booking")).pack(anchor="e")
         self.bookings_tree = self._tree(
             frame,
             [("id", "№"), ("checkin", "Заезд"), ("checkout", "Выезд"), ("property", "Объект"),
@@ -289,10 +294,12 @@ class App(tk.Tk):
              ("deposit", "Залог"), ("responsible", "Ответственный")],
             [90, 85, 85, 170, 150, 105, 55, 90, 90, 95, 95, 95, 85, 135, 125, 90, 95, 85, 140],
         )
+        self.bookings_tree.tag_configure("unread", background="#DBEAFE", foreground="#172B4D")
         self.bookings_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
         self.bookings_tree.configure(selectmode="extended")
         self.bookings_tree.tag_configure("advance_ok", background="#FFFFFF", foreground="#16A34A")
         self.bookings_tree.tag_configure("advance_attention", background="#FFFFFF", foreground="#B45309")
+        self.bookings_tree.bind("<<TreeviewSelect>>", lambda event: self.mark_selected_read(self.bookings_tree, "booking"))
 
     def _payments_tab(self):
         frame = self._tab("Платежи")
@@ -303,6 +310,7 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Провести все видимые", command=self.review_all_visible).pack(side="left")
         ttk.Button(buttons, text="Удалить / вернуть", command=self.toggle_payments_deleted).pack(side="left", padx=6)
         ttk.Button(buttons, text="Изменить выбранные", command=self.edit_selected_payments).pack(side="left")
+        ttk.Button(buttons, text="Прочитано", command=lambda: self.mark_selected_read(self.payments_tree, "payment")).pack(side="left", padx=6)
         ttk.Label(buttons, text="Чистый доход = по сайту − комиссия").pack(side="left", padx=12)
         legend = ttk.Frame(frame)
         legend.pack(fill="x", pady=(2, 6))
@@ -320,6 +328,7 @@ class App(tk.Tk):
             [140, 85, 160, 145, 105, 90, 90, 95, 70, 70, 180],
         )
         self.payments_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
+        self.payments_tree.tag_configure("unread", background="#DBEAFE", foreground="#172B4D")
         self.payments_tree.tag_configure("new", background="#FFFFFF", foreground="#172B4D")
         self.payments_tree.tag_configure("reviewed", background="#DCFCE7", foreground="#172B4D")
         self.payments_tree.tag_configure("attention", background="#FEF3C7", foreground="#172B4D")
@@ -327,6 +336,7 @@ class App(tk.Tk):
         self.payments_tree.bind("<Double-1>", lambda event: self.edit_payment())
         self.payments_tree.bind("<Motion>", self.show_payment_tooltip)
         self.payments_tree.bind("<Leave>", lambda event: self.hide_tooltip())
+        self.payments_tree.bind("<<TreeviewSelect>>", lambda event: self.mark_selected_read(self.payments_tree, "payment"))
 
     def _reviews_tab(self):
         frame = self._tab("Сверка (0)")
@@ -970,6 +980,8 @@ class App(tk.Tk):
                 tag = None
             if item["local_deleted"]:
                 tag = "local_deleted"
+            elif item["is_unread"]:
+                tag = "unread"
             self.bookings_tree.insert(
                 "", "end", iid=str(item["id"]), tags=(tag,) if tag else (), values=(
                     item["id"], item["checkin"], item["checkout"], item["property_name"], item["guest_name"],
@@ -989,7 +1001,7 @@ class App(tk.Tk):
         for item in rows:
             self.payments_tree.insert(
                 "", "end", iid=item["fingerprint"],
-                tags=("local_deleted" if item["local_deleted"] else "attention" if item["needs_attention"] else "reviewed" if item["reviewed"] else "new",), values=(
+                tags=("local_deleted" if item["local_deleted"] else "attention" if item["needs_attention"] else "unread" if item["is_unread"] else "reviewed" if item["reviewed"] else "new",), values=(
                     item["paid_at"].replace("T", " ")[:16], item["booking_id"], item["property_name"],
                     item["guest_name"], item["invoice_name"], fmt_money(item["amount"]),
                     fmt_money(item["commission_amount"]), fmt_money(item["net_amount"]),
@@ -1163,6 +1175,55 @@ class App(tk.Tk):
             self.adjustments_tree.insert("", "end", iid=str(item["id"]),
                                          values=(item["id"], fmt_money(item["amount"]), item["comment"]))
 
+    def background_watch(self):
+        if self.db.get_meta("background_watch_enabled", "1") != "1":
+            return
+        if self.sync_running or self.watch_running:
+            self.after(60000, self.background_watch)
+            return
+        if self.watch_snooze_until and datetime.now().astimezone() < self.watch_snooze_until:
+            self.after(5 * 60 * 1000, self.background_watch)
+            return
+        try:
+            username, password = load_credentials(CREDENTIALS_PATH)
+        except Exception:
+            return
+        self.watch_running = True
+        start, end = default_period()
+        today = date.today()
+
+        def worker():
+            client = None
+            try:
+                client = RealtyCalendarReadOnly(username, password)
+                changes = check_site_changes(self.db, client, start, end, start, today)
+                if changes["total"]:
+                    self.after(0, self.offer_site_changes, changes, start, end)
+            except Exception:
+                pass
+            finally:
+                if client:
+                    client.close()
+                self.watch_running = False
+                self.after(5 * 60 * 1000, self.background_watch)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def offer_site_changes(self, changes, start, end):
+        text = (
+            f"На сайте обнаружены записи:\n"
+            f"Новые брони: {changes['bookings_new']}; изменённые: {changes['bookings_changed']}\n"
+            f"Новые платежи: {changes['payments_new']}; изменённые: {changes['payments_changed']}\n\n"
+            "Загрузить изменения в локальную базу?"
+        )
+        if messagebox.askyesno("Новые данные на сайте", text):
+            self.from_var.set(start.isoformat())
+            self.to_var.set(end.isoformat())
+            self.start_sync(manual=False)
+        else:
+            self.watch_snooze_until = datetime.now().astimezone() + timedelta(minutes=15)
+            self.status_var.set("Загрузка новых записей отложена")
+
     def sync_if_stale(self):
         last = self.db.get_meta("last_sync")
         if not last:
@@ -1171,15 +1232,15 @@ class App(tk.Tk):
         try:
             age = datetime.now().astimezone() - datetime.fromisoformat(last)
             if age.total_seconds() > 6 * 3600:
-                self.start_sync()
+                self.start_sync(manual=False)
         except ValueError:
             pass
 
     def periodic_sync(self):
-        self.start_sync()
+        self.start_sync(manual=False)
         self.after(6 * 60 * 60 * 1000, self.periodic_sync)
 
-    def start_sync(self):
+    def start_sync(self, manual=True):
         if self.sync_running:
             return
         try:
@@ -1211,7 +1272,7 @@ class App(tk.Tk):
                 apply_known_report_rules(self.db)
                 self.after(0, self.sync_done, bookings, payments, expenses)
             except Exception as exc:
-                self.after(0, self.sync_failed, str(exc))
+                self.after(0, self.sync_failed, str(exc), manual)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1222,12 +1283,13 @@ class App(tk.Tk):
         self.refresh_all()
         self.status_var.set(f"Синхронизировано: {bookings} броней, {payments} платежей, {expenses} расходов")
 
-    def sync_failed(self, error):
+    def sync_failed(self, error, manual=True):
         self.sync_running = False
         self.last_sync_error = error
         self.status_var.set("Ошибка синхронизации — доступен повторный запуск")
         self.refresh_all()
-        messagebox.showerror("Синхронизация", error)
+        if manual or self.db.get_meta("sync_error_notifications", "0") == "1":
+            messagebox.showerror("Синхронизация", error)
 
     def show_payment_tooltip(self, event):
         row = self.payments_tree.identify_row(event.y)
@@ -1278,6 +1340,22 @@ class App(tk.Tk):
                 self.db.set_payment_reviewed(fingerprint, not item["reviewed"])
         self.refresh_all()
         self.status_var.set(f"Обновлено платежей: {len(selected)}. Изменения сохранены локально")
+
+    def mark_selected_read(self, tree, record_type):
+        selected = tree.selection()
+        unread = []
+        for record_id in selected:
+            if "unread" in tree.item(record_id, "tags"):
+                unread.append(record_id)
+        if not unread:
+            return
+        self.db.mark_read(record_type, unread)
+        for record_id in unread:
+            tags = [tag for tag in tree.item(record_id, "tags") if tag != "unread"]
+            if record_type == "payment" and not tags:
+                payment = self.db.get_payment(record_id)
+                tags = ["reviewed"] if payment and payment["reviewed"] else ["new"]
+            tree.item(record_id, tags=tags)
 
     def edit_selected_payments(self):
         selected = self.payments_tree.selection()
@@ -2068,6 +2146,31 @@ class SettingsDialog(Modal):
         density_box.bind("<<ComboboxSelected>>", lambda event: self.master.set_density(
             {"Компактный": "compact", "Обычный": "normal", "Крупный": "large"}[self.density.get()]
         ))
+        self.background_watch = tk.BooleanVar(
+            value=self.master.db.get_meta("background_watch_enabled", "1") == "1"
+        )
+        ttk.Checkbutton(self.body, text="Фоновая проверка новых записей",
+                        variable=self.background_watch, command=self.toggle_watch).grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=(12, 0)
+        )
+        self.sync_notifications = tk.BooleanVar(
+            value=self.master.db.get_meta("sync_error_notifications", "0") == "1"
+        )
+        ttk.Checkbutton(self.body, text="Уведомлять об ошибках фоновой синхронизации",
+                        variable=self.sync_notifications, command=self.toggle_sync_notifications).grid(
+            row=11, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
+
+    def toggle_watch(self):
+        enabled = self.background_watch.get()
+        self.master.db.set_meta("background_watch_enabled", "1" if enabled else "0")
+        if enabled:
+            self.master.background_watch()
+
+    def toggle_sync_notifications(self):
+        self.master.db.set_meta(
+            "sync_error_notifications", "1" if self.sync_notifications.get() else "0"
+        )
 
     def save(self):
         try:
