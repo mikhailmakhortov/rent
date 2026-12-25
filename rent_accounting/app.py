@@ -1486,7 +1486,7 @@ class DateRangePopup(tk.Toplevel):
         self.on_select = on_select
         self.draft_start = date.fromisoformat(start_variable.get())
         self.draft_end = date.fromisoformat(end_variable.get())
-        self.visible_start = self.draft_start.replace(day=1)
+        self.visible_start = self.shift_month(date.today().replace(day=1), -1)
         self.selecting_second = False
         self.title("Выбор периода")
         self.configure(bg="#FFFFFF")
@@ -1601,7 +1601,7 @@ class DateRangePopup(tk.Toplevel):
         else:
             start, end = date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)
         self.draft_start, self.draft_end = start, end
-        self.visible_start = start.replace(day=1)
+        self.visible_start = self.shift_month(start.replace(day=1), -1)
         self.selecting_second = False
         self.render()
 
