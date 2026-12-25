@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import font as tkfont
 
 from .db import Database, money, period_bounds
 from .importers import apply_known_report_rules, import_owner_expenses
@@ -17,7 +18,7 @@ from .feature_dialogs import (
 )
 from .reports import default_owner_path, default_summary_path, export_owner_report, export_summary
 from .security import load_credentials, save_credentials
-from .services.backup import create_backup, restore_backup
+from .services.backup import clear_database, create_backup, restore_backup
 from .services.bank import import_statement, list_bank_transactions, rematch_transactions
 from .services.closures import create_closure, list_closures
 from .services.controls import collect_anomalies, financial_state, task_counts
@@ -102,6 +103,7 @@ class App(tk.Tk):
         self.refresh_all()
         ensure_windows_scheduler()
         self.after(1500, self.sync_if_stale)
+        self.after(2500, self.auto_update_at_startup)
         self.after(6 * 60 * 60 * 1000, self.periodic_sync)
 
     def _configure_styles(self):
@@ -252,6 +254,7 @@ class App(tk.Tk):
         frame = self._tab("Брони")
         ttk.Label(frame, text="Суммы распределяются по ночам выбранного периода. Аванс: ожидание / получено / разница.",
                   foreground="#475569").pack(anchor="w", pady=(0, 5))
+        ttk.Button(frame, text="Удалить / вернуть выбранные", command=self.toggle_bookings_deleted).pack(anchor="e", pady=4)
         self.bookings_tree = self._tree(
             frame,
             [("id", "№"), ("checkin", "Заезд"), ("checkout", "Выезд"), ("property", "Объект"),
@@ -263,6 +266,8 @@ class App(tk.Tk):
              ("deposit", "Залог")],
             [90, 85, 85, 170, 150, 105, 55, 90, 90, 95, 95, 95, 85, 135, 125, 90, 95, 85],
         )
+        self.bookings_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
+        self.bookings_tree.configure(selectmode="extended")
         self.bookings_tree.tag_configure("advance_ok", background="#FFFFFF", foreground="#16A34A")
         self.bookings_tree.tag_configure("advance_attention", background="#FFFFFF", foreground="#B45309")
 
@@ -273,6 +278,7 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Изменить", command=self.edit_payment).pack(side="left")
         ttk.Button(buttons, text="Провести / снять отметку", command=self.toggle_payments).pack(side="left", padx=6)
         ttk.Button(buttons, text="Провести все видимые", command=self.review_all_visible).pack(side="left")
+        ttk.Button(buttons, text="Удалить / вернуть", command=self.toggle_payments_deleted).pack(side="left", padx=6)
         ttk.Label(buttons, text="Чистый доход = по сайту − комиссия").pack(side="left", padx=12)
         legend = ttk.Frame(frame)
         legend.pack(fill="x", pady=(2, 6))
@@ -289,6 +295,7 @@ class App(tk.Tk):
              ("comment", "Комментарий")],
             [140, 85, 160, 145, 105, 90, 90, 95, 70, 70, 180],
         )
+        self.payments_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
         self.payments_tree.tag_configure("new", background="#FFFFFF", foreground="#172B4D")
         self.payments_tree.tag_configure("reviewed", background="#DCFCE7", foreground="#172B4D")
         self.payments_tree.tag_configure("attention", background="#FEF3C7", foreground="#172B4D")
@@ -343,7 +350,7 @@ class App(tk.Tk):
         buttons.pack(fill="x", pady=4)
         ttk.Button(buttons, text="Добавить", command=self.add_expense).pack(side="left")
         ttk.Button(buttons, text="Изменить", command=self.edit_expense).pack(side="left", padx=5)
-        ttk.Button(buttons, text="Удалить", command=self.delete_expense).pack(side="left")
+        ttk.Button(buttons, text="Удалить / вернуть", command=self.toggle_expense_deleted).pack(side="left")
         ttk.Button(buttons, text="Шаблон", command=lambda: ExpenseTemplateDialog(self)).pack(side="left", padx=6)
         ttk.Button(buttons, text="Общий расход", command=self.add_shared_expense).pack(side="left")
         ttk.Button(buttons, text="Импорт из старого Excel", command=self.import_expenses).pack(side="right")
@@ -353,6 +360,7 @@ class App(tk.Tk):
              ("amount", "Сумма"), ("comment", "Комментарий"), ("source", "Источник")],
             [55, 90, 180, 180, 100, 300, 180],
         )
+        self.expenses_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
 
     def _owner_tab(self):
         frame = self._tab("Отчёт собственнику")
@@ -744,7 +752,8 @@ class App(tk.Tk):
 
     def _refresh_bookings(self, start, end, property_id, owner_name):
         self.bookings_tree.delete(*self.bookings_tree.get_children())
-        for item in self.db.list_bookings(property_id=property_id, start=start, end=end, owner_name=owner_name):
+        for item in self.db.list_bookings(property_id=property_id, start=start, end=end, owner_name=owner_name,
+                                          include_local_deleted=True):
             if not self._matches(item):
                 continue
             advance = self.db.advance_info(item["id"])
@@ -758,6 +767,8 @@ class App(tk.Tk):
             else:
                 advance_values = ("—", "—", "—", "Не задан")
                 tag = None
+            if item["local_deleted"]:
+                tag = "local_deleted"
             self.bookings_tree.insert(
                 "", "end", iid=str(item["id"]), tags=(tag,) if tag else (), values=(
                     item["id"], item["checkin"], item["checkout"], item["property_name"], item["guest_name"],
@@ -771,12 +782,13 @@ class App(tk.Tk):
     def _refresh_payments(self, start, end, property_id, owner_name):
         self.payments_tree.delete(*self.payments_tree.get_children())
         rows = [item for item in self.db.list_payments(
-            property_id=property_id, start=start, end=end, owner_name=owner_name
+            property_id=property_id, start=start, end=end, owner_name=owner_name,
+            include_local_deleted=True
         ) if self._matches(item)]
         for item in rows:
             self.payments_tree.insert(
                 "", "end", iid=item["fingerprint"],
-                tags=("attention" if item["needs_attention"] else "reviewed" if item["reviewed"] else "new",), values=(
+                tags=("local_deleted" if item["local_deleted"] else "attention" if item["needs_attention"] else "reviewed" if item["reviewed"] else "new",), values=(
                     item["paid_at"].replace("T", " ")[:16], item["booking_id"], item["property_name"],
                     item["guest_name"], item["invoice_name"], fmt_money(item["amount"]),
                     fmt_money(item["commission_amount"]), fmt_money(item["net_amount"]),
@@ -911,10 +923,12 @@ class App(tk.Tk):
 
     def _refresh_expenses(self, start, end, property_id, owner_name):
         self.expenses_tree.delete(*self.expenses_tree.get_children())
-        for item in self.db.list_expenses(property_id=property_id, start=start, end=end, owner_name=owner_name):
+        for item in self.db.list_expenses(property_id=property_id, start=start, end=end, owner_name=owner_name,
+                                          include_local_deleted=True):
             if not self._matches(item):
                 continue
-            self.expenses_tree.insert("", "end", iid=str(item["id"]), values=(
+            self.expenses_tree.insert("", "end", iid=str(item["id"]),
+                                      tags=("local_deleted",) if item["local_deleted"] else (), values=(
                 item["id"], item["expense_date"], item["property_name"], item["category"],
                 fmt_money(item["amount"]), item["comment"], item["source"],
             ))
@@ -1034,6 +1048,29 @@ class App(tk.Tk):
                 self.db.set_payment_reviewed(fingerprint, not item["reviewed"])
         self.refresh_all()
         self.status_var.set(f"Обновлено платежей: {len(selected)}. Изменения сохранены локально")
+
+    def _toggle_local_deleted(self, tree, record_type):
+        selected = tree.selection()
+        if not selected:
+            messagebox.showinfo("Удаление", "Выберите одну или несколько записей")
+            return
+        table, key = {"payment": ("payments", "fingerprint"),
+                      "booking": ("bookings", "id"), "expense": ("expenses", "id")}[record_type]
+        for record_id in selected:
+            with self.db.connect() as conn:
+                row = conn.execute(f"SELECT local_deleted FROM {table} WHERE {key} = ?", (record_id,)).fetchone()
+            if row:
+                self.db.set_local_deleted(record_type, record_id, not row["local_deleted"])
+        self.refresh_all()
+
+    def toggle_bookings_deleted(self):
+        self._toggle_local_deleted(self.bookings_tree, "booking")
+
+    def toggle_payments_deleted(self):
+        self._toggle_local_deleted(self.payments_tree, "payment")
+
+    def toggle_expense_deleted(self):
+        self._toggle_local_deleted(self.expenses_tree, "expense")
 
     def review_all_visible(self):
         ids = self.payments_tree.get_children()
@@ -1220,6 +1257,26 @@ class App(tk.Tk):
             self.db.delete_adjustment(int(selected[0]))
             self.refresh_all()
 
+    def clear_local_data(self):
+        if self.sync_running:
+            messagebox.showerror("Очистка базы", "Дождитесь завершения синхронизации")
+            return
+        answer = simpledialog.askstring(
+            "Очистка локальной базы",
+            "Будет создана резервная копия, затем удалены все локальные записи.\nДля продолжения введите ОЧИСТИТЬ:",
+            parent=self,
+        )
+        if answer != "ОЧИСТИТЬ":
+            return
+        try:
+            backup = clear_database(self.db.path)
+            self.db = Database(DB_PATH)
+            self.reload_properties()
+            self.refresh_all()
+            messagebox.showinfo("Очистка базы", f"База очищена. Резервная копия:\n{backup}\nТеперь можно выполнить синхронизацию заново.")
+        except Exception as exc:
+            messagebox.showerror("Очистка базы", str(exc))
+
     def restore_selected_backup(self, backup_path):
         database_path = self.db.path
         safety_copy = restore_backup(database_path, backup_path)
@@ -1227,6 +1284,28 @@ class App(tk.Tk):
         self.reload_properties()
         self.refresh_all()
         self.status_var.set(f"База восстановлена. Страховочная копия: {safety_copy}")
+
+    def auto_update_at_startup(self):
+        if self.sync_running:
+            self.after(30000, self.auto_update_at_startup)
+            return
+
+        def worker():
+            try:
+                update = check_latest_release(ROOT)
+                if update["is_newer"]:
+                    self.after(0, self.status_var.set, f"Новая версия {update['version']}: скачивание…")
+                    installer = download_update(ROOT, update)
+                    self.after(0, self.apply_automatic_update, installer)
+            except Exception:
+                self.after(0, self.status_var.set, "Автопроверка обновления не удалась; доступна ручная проверка")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_automatic_update(self, installer):
+        self.status_var.set("Установка новой версии…")
+        launch_update(ROOT, installer)
+        self.destroy()
 
     def check_program_update(self):
         self.status_var.set("Проверка новой версии на GitHub…")
@@ -1653,6 +1732,10 @@ class SettingsDialog(Modal):
         )
         ttk.Label(self.body, text=f"Текущая версия: {__version__}").grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+        ttk.Button(self.body, text="Очистить локальную базу…",
+                   command=self.master.clear_local_data).grid(
+            row=7, column=0, columnspan=2, sticky="ew", pady=(12, 0)
         )
 
     def save(self):

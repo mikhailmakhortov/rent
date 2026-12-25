@@ -70,3 +70,20 @@ def restore_backup(db_path, backup_path):
         target.close()
     verify_backup(db_path)
     return safety_copy
+
+
+def clear_database(db_path):
+    backup = create_backup(db_path)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        tables = [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )]
+        with connection:
+            for table in tables:
+                connection.execute(f'DELETE FROM "{table}"')
+            connection.execute("DELETE FROM sqlite_sequence")
+    finally:
+        connection.close()
+    return backup

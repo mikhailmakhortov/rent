@@ -38,12 +38,12 @@ def collect_anomalies(db, start=None, end=None):
         )}
         duplicate_rows = conn.execute(
             """SELECT booking_id, amount, paid_at, COUNT(*) AS count FROM payments
-               WHERE deleted = 0 GROUP BY booking_id, amount, paid_at HAVING COUNT(*) > 1"""
+               WHERE deleted = 0 AND local_deleted = 0 GROUP BY booking_id, amount, paid_at HAVING COUNT(*) > 1"""
         ).fetchall()
         payment_without_booking = conn.execute(
             """SELECT p.fingerprint, p.booking_id, p.amount FROM payments p
                LEFT JOIN bookings b ON b.id = p.booking_id
-               WHERE p.deleted = 0 AND b.id IS NULL"""
+               WHERE p.deleted = 0 AND p.local_deleted = 0 AND b.id IS NULL"""
         ).fetchall()
     for payment in payment_without_booking:
         result.append({"type": "payment_without_booking", "booking_id": payment["booking_id"],

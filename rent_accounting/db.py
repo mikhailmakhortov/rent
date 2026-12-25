@@ -134,6 +134,7 @@ class Database:
                     property_name TEXT NOT NULL,
                     status TEXT,
                     is_deleted INTEGER NOT NULL DEFAULT 0,
+                    local_deleted INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT,
                     updated_at TEXT,
                     checkin TEXT NOT NULL,
@@ -195,6 +196,7 @@ class Database:
                     guest_phone TEXT DEFAULT '',
                     canceled INTEGER NOT NULL DEFAULT 0,
                     deleted INTEGER NOT NULL DEFAULT 0,
+                    local_deleted INTEGER NOT NULL DEFAULT 0,
                     reviewed INTEGER NOT NULL DEFAULT 0,
                     reviewed_at TEXT,
                     edited INTEGER NOT NULL DEFAULT 0,
@@ -216,6 +218,7 @@ class Database:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     is_deleted INTEGER NOT NULL DEFAULT 0,
+                    local_deleted INTEGER NOT NULL DEFAULT 0,
                     last_seen_at TEXT,
                     raw_json TEXT
                 );
@@ -309,6 +312,7 @@ class Database:
             expense_columns = {row["name"] for row in conn.execute("PRAGMA table_info(expenses)")}
             for name, definition in (
                 ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
+                ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_seen_at", "TEXT"),
                 ("raw_json", "TEXT"),
             ):
@@ -317,6 +321,7 @@ class Database:
             booking_columns = {row["name"] for row in conn.execute("PRAGMA table_info(bookings)")}
             for name, definition in (
                 ("additional_amount", "REAL NOT NULL DEFAULT 0"),
+                ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
                 ("edited", "INTEGER NOT NULL DEFAULT 0"),
                 ("edited_at", "TEXT"),
                 ("site_gross_amount", "REAL"),
@@ -345,6 +350,7 @@ class Database:
                 ("reviewed_at", "TEXT"),
                 ("edited", "INTEGER NOT NULL DEFAULT 0"),
                 ("edited_at", "TEXT"),
+                ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
                 ("commission_amount", "REAL NOT NULL DEFAULT 0"),
                 ("net_amount", "REAL NOT NULL DEFAULT 0"),
                 ("net_edited", "INTEGER NOT NULL DEFAULT 0"),
@@ -744,7 +750,7 @@ class Database:
         with self.connect() as conn:
             rows = [dict(row) for row in conn.execute(
                 """SELECT *, COALESCE(actual_nights, nights) AS effective_nights
-                   FROM bookings WHERE needs_review = 1 ORDER BY checkin, id"""
+                   FROM bookings WHERE needs_review = 1 AND local_deleted = 0 ORDER BY checkin, id"""
             )]
         if month or start:
             allowed_ids = {
@@ -886,7 +892,7 @@ class Database:
         with self.connect() as conn:
             booking = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
             payments = [dict(row) for row in conn.execute(
-                "SELECT * FROM payments WHERE booking_id = ? AND deleted = 0 ORDER BY paid_at, fingerprint",
+                "SELECT * FROM payments WHERE booking_id = ? AND deleted = 0 AND local_deleted = 0 ORDER BY paid_at, fingerprint",
                 (booking_id,),
             )]
             if not booking or not payments:
@@ -1024,6 +1030,21 @@ class Database:
                         (synced_at, synced_at, row["id"]),
                     )
 
+    def set_local_deleted(self, record_type, record_id, deleted):
+        mapping = {
+            "payment": ("payments", "fingerprint"),
+            "booking": ("bookings", "id"),
+            "expense": ("expenses", "id"),
+        }
+        if record_type not in mapping:
+            raise ValueError("Неизвестный тип записи")
+        table, key = mapping[record_type]
+        with self.connect() as conn:
+            conn.execute(
+                f"UPDATE {table} SET local_deleted = ? WHERE {key} = ?",
+                (int(bool(deleted)), record_id),
+            )
+
     def update_expense(self, expense_id, expense_date, amount, category, comment):
         amount = money(amount)
         if amount <= 0:
@@ -1037,12 +1058,14 @@ class Database:
             )
 
     def delete_expense(self, expense_id):
-        with self.connect() as conn:
-            conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+        self.set_local_deleted("expense", expense_id, True)
 
-    def list_expenses(self, month=None, property_id=None, start=None, end=None, owner_name=None):
+    def list_expenses(self, month=None, property_id=None, start=None, end=None, owner_name=None,
+                      include_local_deleted=False):
         sql = """SELECT e.*, p.name AS property_name FROM expenses e
                  JOIN properties p ON p.id = e.property_id WHERE e.is_deleted = 0"""
+        if not include_local_deleted:
+            sql += " AND e.local_deleted = 0"
         params = []
         if month or start:
             period_start, period_end = period_bounds(month, start, end)
@@ -1076,8 +1099,11 @@ class Database:
         with self.connect() as conn:
             conn.execute("DELETE FROM adjustments WHERE id = ?", (adjustment_id,))
 
-    def list_bookings(self, month=None, property_id=None, include_inactive=False, start=None, end=None, owner_name=None):
+    def list_bookings(self, month=None, property_id=None, include_inactive=False, start=None, end=None,
+                      owner_name=None, include_local_deleted=False):
         sql = "SELECT *, COALESCE(actual_nights, nights) AS effective_nights FROM bookings WHERE 1 = 1"
+        if not include_local_deleted:
+            sql += " AND local_deleted = 0"
         params = []
         if month or start:
             period_start, period_end = period_bounds(month, start, end)
@@ -1101,11 +1127,14 @@ class Database:
             return [allocate_booking(row, period_start, period_end) for row in rows]
         return rows
 
-    def list_payments(self, month=None, property_id=None, start=None, end=None, owner_name=None):
+    def list_payments(self, month=None, property_id=None, start=None, end=None, owner_name=None,
+                      include_local_deleted=False):
         sql = """SELECT payments.*, COALESCE((
                      SELECT b.needs_review FROM bookings b WHERE b.id = payments.booking_id
                  ), 0) AS needs_attention
                  FROM payments WHERE deleted = 0"""
+        if not include_local_deleted:
+            sql += " AND local_deleted = 0"
         params = []
         if month or start:
             period_start, period_end = period_bounds(month, start, end)
