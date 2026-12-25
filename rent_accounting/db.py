@@ -294,6 +294,11 @@ class Database:
                     max_percent REAL NOT NULL DEFAULT 100,
                     enabled INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS control_rules (
+                    code TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                );
                 CREATE TABLE IF NOT EXISTS sync_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     started_at TEXT NOT NULL,
@@ -380,6 +385,18 @@ class Database:
                     ("Avito.ru", 1, 30), ("Ostrovok.ru", 1, 30), ("Sutochno.ru", 1, 30),
                     ("Яндекс Путешествия", 1, 30), ("Bronevik.com", 1, 30),
                     ("Ozon Travel", 1, 30), ("Apart Sharing", 1, 30),
+                ),
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO control_rules(code, title) VALUES (?, ?)",
+                (
+                    ("duplicate_payment", "Повторы платежей"),
+                    ("payment_without_booking", "Платёж без брони"),
+                    ("refund_without_payment", "Возврат без положительного платежа"),
+                    ("no_income", "Доход брони без поступлений"),
+                    ("negative_income", "Отрицательный доход"),
+                    ("advance", "Недоплата или опоздание аванса"),
+                    ("closed_period", "Изменение закрытого отчёта"),
                 ),
             )
 

@@ -14,7 +14,7 @@ from .db import Database, money, period_bounds
 from .importers import apply_known_report_rules, import_owner_expenses
 from .feature_dialogs import (
     BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, ReportPreviewDialog,
-    SendingSettingsDialog, SharedExpenseDialog,
+    RulesDialog, SendingSettingsDialog, SharedExpenseDialog,
 )
 from .reports import default_owner_path, default_summary_path, export_owner_report, export_summary
 from .security import load_credentials, save_credentials
@@ -795,10 +795,11 @@ class App(tk.Tk):
                     "Да" if item["reviewed"] else "Нет", "Да" if item["edited"] else "Нет", item["comment"],
                 ),
             )
+        active_rows = [item for item in rows if not item["local_deleted"]]
         self.payments_totals_var.set(
-            f"По сайту: {fmt_money(sum(x['amount'] for x in rows))} ₽  ·  "
-            f"Комиссия: {fmt_money(sum(x['commission_amount'] for x in rows))} ₽  ·  "
-            f"Чистый доход: {fmt_money(sum(x['net_amount'] for x in rows))} ₽"
+            f"По сайту: {fmt_money(sum(x['amount'] for x in active_rows))} ₽  ·  "
+            f"Комиссия: {fmt_money(sum(x['commission_amount'] for x in active_rows))} ₽  ·  "
+            f"Чистый доход: {fmt_money(sum(x['net_amount'] for x in active_rows))} ₽"
         )
 
     def load_review_editor(self):
@@ -1736,6 +1737,10 @@ class SettingsDialog(Modal):
         ttk.Button(self.body, text="Очистить локальную базу…",
                    command=self.master.clear_local_data).grid(
             row=7, column=0, columnspan=2, sticky="ew", pady=(12, 0)
+        )
+        ttk.Button(self.body, text="Правила контроля и комиссии",
+                   command=lambda: RulesDialog(self.master)).grid(
+            row=8, column=0, columnspan=2, sticky="ew", pady=(8, 0)
         )
 
     def save(self):

@@ -245,3 +245,138 @@ class BackupManagerDialog(FeatureModal):
 
     def open_folder(self):
         os.startfile(Path(self.db.path).parent / "backups")
+
+
+class RulesDialog(FeatureModal):
+    def __init__(self, parent):
+        super().__init__(parent, "Правила контроля и комиссии")
+        self.geometry("900x600")
+        self.notebook = ttk.Notebook(self.body)
+        self.notebook.pack(fill="both", expand=True)
+        self.commission_tab = ttk.Frame(self.notebook, padding=10)
+        self.control_tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.commission_tab, text="Комиссии площадок")
+        self.notebook.add(self.control_tab, text="Правила контроля")
+        self.build_commission_tab()
+        self.build_control_tab()
+
+    def build_commission_tab(self):
+        self.commission_tree = ttk.Treeview(
+            self.commission_tab, columns=("id", "source", "min", "max", "enabled"), show="headings"
+        )
+        for key, title, width in (("id", "ID", 45), ("source", "Источник", 220),
+                                  ("min", "Мин. %", 90), ("max", "Макс. %", 90), ("enabled", "Включено", 100)):
+            self.commission_tree.heading(key, text=title)
+            self.commission_tree.column(key, width=width, anchor="w")
+        self.commission_tree.pack(fill="both", expand=True)
+        self.commission_tree.bind("<<TreeviewSelect>>", lambda event: self.load_commission())
+        form = ttk.Frame(self.commission_tab)
+        form.pack(fill="x", pady=10)
+        self.rule_id = None
+        self.rule_source = tk.StringVar()
+        self.rule_min = tk.StringVar()
+        self.rule_max = tk.StringVar()
+        self.rule_enabled = tk.BooleanVar(value=True)
+        for column, label, variable in ((0, "Источник", self.rule_source), (1, "Мин. %", self.rule_min),
+                                        (2, "Макс. %", self.rule_max)):
+            ttk.Label(form, text=label).grid(row=0, column=column, sticky="w")
+            ttk.Entry(form, textvariable=variable, width=24 if column == 0 else 12).grid(row=1, column=column, padx=5)
+        ttk.Checkbutton(form, text="Включено", variable=self.rule_enabled).grid(row=1, column=3)
+        ttk.Button(form, text="Новое", command=self.new_commission).grid(row=1, column=4, padx=5)
+        ttk.Button(form, text="Сохранить", style="Accent.TButton", command=self.save_commission).grid(row=1, column=5)
+        ttk.Button(form, text="Удалить", command=self.delete_commission).grid(row=1, column=6, padx=5)
+        self.refresh_commission()
+
+    def refresh_commission(self):
+        self.commission_tree.delete(*self.commission_tree.get_children())
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT * FROM commission_rules ORDER BY source").fetchall()
+        for row in rows:
+            self.commission_tree.insert("", "end", iid=str(row["id"]), values=(
+                row["id"], row["source"], row["min_percent"], row["max_percent"],
+                "Да" if row["enabled"] else "Нет",
+            ))
+
+    def load_commission(self):
+        selected = self.commission_tree.selection()
+        if not selected:
+            return
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM commission_rules WHERE id = ?", (int(selected[0]),)).fetchone()
+        self.rule_id = row["id"]
+        self.rule_source.set(row["source"])
+        self.rule_min.set(str(row["min_percent"]))
+        self.rule_max.set(str(row["max_percent"]))
+        self.rule_enabled.set(bool(row["enabled"]))
+
+    def new_commission(self):
+        self.rule_id = None
+        self.rule_source.set("")
+        self.rule_min.set("1")
+        self.rule_max.set("30")
+        self.rule_enabled.set(True)
+
+    def save_commission(self):
+        try:
+            minimum = float(self.rule_min.get().replace(",", "."))
+            maximum = float(self.rule_max.get().replace(",", "."))
+            if not self.rule_source.get().strip() or minimum < 0 or maximum < minimum:
+                raise ValueError("Проверьте источник и проценты")
+            with self.db.connect() as conn:
+                if self.rule_id:
+                    conn.execute(
+                        """UPDATE commission_rules SET source = ?, min_percent = ?, max_percent = ?, enabled = ?
+                           WHERE id = ?""",
+                        (self.rule_source.get().strip(), minimum, maximum, int(self.rule_enabled.get()), self.rule_id),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO commission_rules(source, min_percent, max_percent, enabled) VALUES (?, ?, ?, ?)",
+                        (self.rule_source.get().strip(), minimum, maximum, int(self.rule_enabled.get())),
+                    )
+            self.refresh_commission()
+            self.parent.refresh_all()
+        except Exception as exc:
+            messagebox.showerror("Правило комиссии", str(exc), parent=self)
+
+    def delete_commission(self):
+        if not self.rule_id:
+            return
+        if messagebox.askyesno("Удаление правила", "Удалить правило комиссии?", parent=self):
+            with self.db.connect() as conn:
+                conn.execute("DELETE FROM commission_rules WHERE id = ?", (self.rule_id,))
+            self.new_commission()
+            self.refresh_commission()
+            self.parent.refresh_all()
+
+    def build_control_tab(self):
+        self.control_tree = ttk.Treeview(
+            self.control_tab, columns=("code", "title", "enabled"), show="headings"
+        )
+        for key, title, width in (("code", "Код", 230), ("title", "Проверка", 400), ("enabled", "Включено", 100)):
+            self.control_tree.heading(key, text=title)
+            self.control_tree.column(key, width=width, anchor="w")
+        self.control_tree.pack(fill="both", expand=True)
+        ttk.Button(self.control_tab, text="Включить / выключить выбранное",
+                   command=self.toggle_control).pack(anchor="e", pady=10)
+        self.refresh_control()
+
+    def refresh_control(self):
+        self.control_tree.delete(*self.control_tree.get_children())
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT * FROM control_rules ORDER BY title").fetchall()
+        for row in rows:
+            self.control_tree.insert("", "end", iid=row["code"], values=(
+                row["code"], row["title"], "Да" if row["enabled"] else "Нет",
+            ))
+
+    def toggle_control(self):
+        selected = self.control_tree.selection()
+        if not selected:
+            return
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE control_rules SET enabled = 1 - enabled WHERE code = ?", (selected[0],)
+            )
+        self.refresh_control()
+        self.parent.refresh_all()

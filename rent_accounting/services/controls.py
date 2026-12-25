@@ -36,6 +36,9 @@ def collect_anomalies(db, start=None, end=None):
         rules = {row["source"]: dict(row) for row in conn.execute(
             "SELECT * FROM commission_rules WHERE enabled = 1"
         )}
+        enabled_rules = {row["code"]: row["enabled"] for row in conn.execute(
+            "SELECT code, enabled FROM control_rules"
+        )}
         duplicate_rows = conn.execute(
             """SELECT booking_id, amount, paid_at, COUNT(*) AS count FROM payments
                WHERE deleted = 0 AND local_deleted = 0 GROUP BY booking_id, amount, paid_at HAVING COUNT(*) > 1"""
@@ -45,11 +48,15 @@ def collect_anomalies(db, start=None, end=None):
                LEFT JOIN bookings b ON b.id = p.booking_id
                WHERE p.deleted = 0 AND p.local_deleted = 0 AND b.id IS NULL"""
         ).fetchall()
+
+    def add(item):
+        if enabled_rules.get(item["type"], 1):
+            result.append(item)
     for payment in payment_without_booking:
-        result.append({"type": "payment_without_booking", "booking_id": payment["booking_id"],
+        add({"type": "payment_without_booking", "booking_id": payment["booking_id"],
                        "message": f"Платёж без связанной брони: {payment['amount']}"})
     for duplicate in duplicate_rows:
-        result.append({"type": "duplicate_payment", "booking_id": duplicate["booking_id"],
+        add({"type": "duplicate_payment", "booking_id": duplicate["booking_id"],
                        "message": f"Повтор платежа {duplicate['amount']} от {duplicate['paid_at']}"})
     for booking in bookings:
         source = booking["source"]
@@ -59,28 +66,28 @@ def collect_anomalies(db, start=None, end=None):
         if rule and gross:
             percent = commission / gross * 100
             if commission <= 0:
-                result.append({"type": "zero_commission", "booking_id": booking["id"],
+                add({"type": "zero_commission", "booking_id": booking["id"],
                                "message": f"{source}: нулевая комиссия"})
             elif percent < rule["min_percent"] or percent > rule["max_percent"]:
-                result.append({"type": "commission_rate", "booking_id": booking["id"],
+                add({"type": "commission_rate", "booking_id": booking["id"],
                                "message": f"{source}: комиссия {percent:.2f}% вне правила"})
         if booking["net_amount"] < 0:
-            result.append({"type": "negative_income", "booking_id": booking["id"],
+            add({"type": "negative_income", "booking_id": booking["id"],
                            "message": "Отрицательный доход брони"})
         state = financial_state(db, booking["id"])
         if gross > 0 and not state["positive"]:
-            result.append({"type": "no_income", "booking_id": booking["id"],
+            add({"type": "no_income", "booking_id": booking["id"],
                            "message": "Есть доход брони, но нет положительных поступлений"})
         if state["refunds"] and not state["positive"]:
-            result.append({"type": "refund_without_payment", "booking_id": booking["id"],
+            add({"type": "refund_without_payment", "booking_id": booking["id"],
                            "message": "Возврат без положительного платежа"})
         advance = state["advance"]
         if advance["expected"] and advance["status"] in ("Недоплата", "Оплачен с опозданием"):
-            result.append({"type": "advance", "booking_id": booking["id"],
+            add({"type": "advance", "booking_id": booking["id"],
                            "message": f"Аванс: {advance['status']}; разница {advance['difference']}"})
     for closure in list_closures(db):
         if closure["changed_after_close"] and not closure["superseded"]:
-            result.append({"type": "closed_period", "booking_id": None,
+            add({"type": "closed_period", "booking_id": None,
                            "message": f"Закрытый отчёт {closure['period_start']} — {closure['period_end']} изменился"})
     return result
 
