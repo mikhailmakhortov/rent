@@ -1,12 +1,16 @@
+from datetime import datetime
+
 from .closures import list_closures
+from .custom_rules import evaluate_custom_rules
 from ..db import money
 
 
-def financial_state(db, booking_id):
-    booking = db.get_booking(booking_id)
+def financial_state(db, booking_id, payments=None, advance=None, booking=None):
+    booking = booking or db.get_booking(booking_id)
     if not booking:
         raise ValueError("Бронь не найдена")
-    payments = [item for item in db.list_payments() if item["booking_id"] == booking_id]
+    if payments is None:
+        payments = [item for item in db.list_payments() if item["booking_id"] == booking_id]
     positive = money(sum(item["amount"] for item in payments if item["amount"] > 0))
     refunds = money(sum(item["amount"] for item in payments if item["amount"] < 0))
     paid = money(positive + refunds)
@@ -23,7 +27,8 @@ def financial_state(db, booking_id):
         status = "Оплачено"
     return {
         "gross": gross, "positive": positive, "refunds": refunds, "paid": paid,
-        "debt": debt, "overpayment": overpayment, "advance": db.advance_info(booking_id),
+        "debt": debt, "overpayment": overpayment,
+        "advance": advance or db.advance_info(booking_id, payments, booking),
         "deposit": money(booking["deposit_amount"]), "final_income": money(booking["net_amount"]),
         "status": status,
     }
@@ -32,6 +37,7 @@ def financial_state(db, booking_id):
 def collect_anomalies(db, start=None, end=None):
     result = []
     bookings = db.list_bookings(include_inactive=False, start=start, end=end) if start else db.list_bookings(include_inactive=False)
+    payment_groups = db.payments_by_booking()
     with db.connect() as conn:
         rules = {row["source"]: dict(row) for row in conn.execute(
             "SELECT * FROM commission_rules WHERE enabled = 1"
@@ -74,7 +80,9 @@ def collect_anomalies(db, start=None, end=None):
         if booking["net_amount"] < 0:
             add({"type": "negative_income", "booking_id": booking["id"],
                            "message": "Отрицательный доход брони"})
-        state = financial_state(db, booking["id"])
+        state = financial_state(
+            db, booking["id"], payment_groups.get(booking["id"], []), booking=booking
+        )
         if gross > 0 and not state["positive"]:
             add({"type": "no_income", "booking_id": booking["id"],
                            "message": "Есть доход брони, но нет положительных поступлений"})
@@ -89,7 +97,13 @@ def collect_anomalies(db, start=None, end=None):
         if closure["changed_after_close"] and not closure["superseded"]:
             add({"type": "closed_period", "booking_id": None,
                            "message": f"Закрытый отчёт {closure['period_start']} — {closure['period_end']} изменился"})
-    return result
+    result.extend(evaluate_custom_rules(db, start, end))
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with db.connect() as conn:
+        snoozed = {(row["anomaly_type"], row["booking_id"]) for row in conn.execute(
+            "SELECT anomaly_type, booking_id FROM anomaly_snoozes WHERE until > ?", (now,)
+        )}
+    return [item for item in result if (item["type"], item["booking_id"]) not in snoozed]
 
 
 def task_counts(db, start, end, anomalies=None):

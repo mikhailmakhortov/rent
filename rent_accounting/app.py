@@ -13,7 +13,7 @@ from tkinter import font as tkfont
 from .db import Database, money, period_bounds
 from .importers import apply_known_report_rules, import_owner_expenses
 from .feature_dialogs import (
-    BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, ReportPreviewDialog,
+    BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, MassPaymentDialog, ReportPreviewDialog,
     RulesDialog, SendingSettingsDialog, SharedExpenseDialog,
 )
 from .reports import default_owner_path, default_summary_path, export_owner_report, export_summary
@@ -23,6 +23,9 @@ from .services.bank import import_statement, list_bank_transactions, rematch_tra
 from .services.closures import create_closure, list_closures
 from .services.controls import collect_anomalies, financial_state, task_counts
 from .services.delivery import list_deliveries
+from .services.report_batch import (
+    fix_owner_reports, generate_owner_reports, owner_batch_rows, send_owner_reports,
+)
 from .services.updater import check_for_updates as check_latest_release, download_update, launch_update
 from .site import sync
 from . import __version__
@@ -95,12 +98,20 @@ class App(tk.Tk):
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Локальная база готова")
         self.last_sync_error = ""
+        self.navigation_history = []
+        self.tooltip = None
+        self.tooltip_row = None
         self.sync_running = False
         self.properties = []
         self._configure_styles()
+        self.apply_saved_density()
         self._build()
         self.reload_properties()
         self.refresh_all()
+        self.bind("<Control-p>", lambda event: self.toggle_payments())
+        self.bind("<Control-f>", lambda event: self.search_entry.focus_set())
+        self.bind("<F5>", lambda event: self.start_sync())
+        self.bind("<Alt-Left>", lambda event: self.go_back())
         ensure_windows_scheduler()
         self.after(1500, self.sync_if_stale)
         self.after(2500, self.auto_update_at_startup)
@@ -152,6 +163,16 @@ class App(tk.Tk):
         style.map("Treeview", background=[("selected", "#DBEAFE")],
                   foreground=[("selected", "#1E3A8A")])
 
+    def set_density(self, mode, save=True):
+        font_size, row_height = {"compact": (9, 25), "normal": (10, 32), "large": (11, 39)}[mode]
+        ttk.Style(self).configure("Treeview", font=("Segoe UI", font_size), rowheight=row_height)
+        if save:
+            self.db.set_meta("table_density", mode)
+            self.status_var.set("Плотность таблиц сохранена")
+
+    def apply_saved_density(self):
+        self.set_density(self.db.get_meta("table_density", "normal"), save=False)
+
     def _build(self):
         header = ttk.Frame(self, style="Card.TFrame", padding=(20, 14))
         header.pack(fill="x")
@@ -160,9 +181,9 @@ class App(tk.Tk):
         ttk.Label(titles, text="Учёт аренды", style="Title.TLabel").pack(anchor="w")
         ttk.Label(titles, text="Локальная база · автоматическая комиссия · отчёты собственникам",
                   style="Subtitle.TLabel").pack(anchor="w", pady=(2, 0))
-        search = ttk.Entry(header, textvariable=self.search_var, width=24)
-        search.pack(side="right", padx=6)
-        search.bind("<Return>", lambda event: self.refresh_all())
+        self.search_entry = ttk.Entry(header, textvariable=self.search_var, width=24)
+        self.search_entry.pack(side="right", padx=6)
+        self.search_entry.bind("<Return>", lambda event: self.refresh_all())
         ttk.Label(header, text="Поиск", style="Card.TLabel").pack(side="right")
         ttk.Button(header, text="Синхронизировать", style="Accent.TButton",
                    command=self.start_sync).pack(side="right")
@@ -197,6 +218,7 @@ class App(tk.Tk):
         self._bank_tab()
         self._control_tab()
         self._report_history_tab()
+        self._report_batch_tab()
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(16, 7),
                   foreground="#475569").pack(fill="x", side="bottom")
 
@@ -205,8 +227,7 @@ class App(tk.Tk):
         self.notebook.add(frame, text=title)
         return frame
 
-    @staticmethod
-    def _tree(frame, columns, widths):
+    def _tree(self, frame, columns, widths):
         container = ttk.Frame(frame)
         container.pack(fill="both", expand=True)
         tree = ModernTreeview(container, columns=[x[0] for x in columns], show="headings")
@@ -223,6 +244,7 @@ class App(tk.Tk):
         xscroll.grid(row=1, column=0, sticky="ew")
         container.rowconfigure(0, weight=1)
         container.columnconfigure(0, weight=1)
+        tree.configure_layout(self.db, f"{frame.winfo_name()}:{len(frame.children)}:{columns[0][0]}")
         return tree
 
     def _summary_tab(self):
@@ -239,6 +261,8 @@ class App(tk.Tk):
                        command=lambda index=target: self.notebook.select(index)).pack(side="left", padx=4)
         self.task_vars["sync_error"] = tk.StringVar(value="Синхронизация")
         ttk.Button(tasks, textvariable=self.task_vars["sync_error"], command=self.start_sync).pack(side="left", padx=4)
+        self.task_vars["suggestion"] = tk.StringVar(value="Исправление")
+        ttk.Button(tasks, textvariable=self.task_vars["suggestion"], command=self.open_search_suggestion).pack(side="left", padx=4)
         self.summary_totals_var = tk.StringVar()
         ttk.Label(frame, textvariable=self.summary_totals_var, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=4)
         self.summary_tree = self._tree(
@@ -263,8 +287,8 @@ class App(tk.Tk):
              ("advance_expected", "Аванс ожид."), ("advance_received", "Аванс получен"),
              ("advance_difference", "Разница"), ("advance_status", "Статус аванса"),
              ("financial_status", "Состояние"), ("debt", "Долг"), ("overpayment", "Переплата"),
-             ("deposit", "Залог")],
-            [90, 85, 85, 170, 150, 105, 55, 90, 90, 95, 95, 95, 85, 135, 125, 90, 95, 85],
+             ("deposit", "Залог"), ("responsible", "Ответственный")],
+            [90, 85, 85, 170, 150, 105, 55, 90, 90, 95, 95, 95, 85, 135, 125, 90, 95, 85, 140],
         )
         self.bookings_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
         self.bookings_tree.configure(selectmode="extended")
@@ -279,6 +303,7 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Провести / снять отметку", command=self.toggle_payments).pack(side="left", padx=6)
         ttk.Button(buttons, text="Провести все видимые", command=self.review_all_visible).pack(side="left")
         ttk.Button(buttons, text="Удалить / вернуть", command=self.toggle_payments_deleted).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Изменить выбранные", command=self.edit_selected_payments).pack(side="left")
         ttk.Label(buttons, text="Чистый доход = по сайту − комиссия").pack(side="left", padx=12)
         legend = ttk.Frame(frame)
         legend.pack(fill="x", pady=(2, 6))
@@ -301,6 +326,8 @@ class App(tk.Tk):
         self.payments_tree.tag_configure("attention", background="#FEF3C7", foreground="#172B4D")
         self.payments_tree.configure(selectmode="extended")
         self.payments_tree.bind("<Double-1>", lambda event: self.edit_payment())
+        self.payments_tree.bind("<Motion>", self.show_payment_tooltip)
+        self.payments_tree.bind("<Leave>", lambda event: self.hide_tooltip())
 
     def _reviews_tab(self):
         frame = self._tab("Сверка (0)")
@@ -409,6 +436,9 @@ class App(tk.Tk):
                    command=lambda: self.open_anomaly_target(1)).pack(side="left", padx=6)
         ttk.Button(buttons, text="Показать платежи", command=lambda: self.open_anomaly_target(2)).pack(side="left")
         ttk.Button(buttons, text="Открыть корректировку", command=self.edit_anomaly).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Провести связанные", command=self.conduct_anomaly_payments).pack(side="left")
+        ttk.Button(buttons, text="Отложить на 7 дней", command=self.snooze_anomaly).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Ответственный", command=self.assign_anomaly_responsible).pack(side="left")
         ttk.Label(buttons, text="Двойной щелчок — переход к броне").pack(side="left", padx=12)
         self.control_detail_var = tk.StringVar(value="Выберите проблему для диагностики")
         ttk.Label(frame, textvariable=self.control_detail_var, wraplength=1200,
@@ -439,6 +469,25 @@ class App(tk.Tk):
             [45, 180, 80, 220, 90, 160, 350],
         )
         self.deliveries_tree.configure(height=7)
+
+    def _report_batch_tab(self):
+        frame = self._tab("Пакет отчётов")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=5)
+        ttk.Button(buttons, text="Сформировать все", style="Accent.TButton",
+                   command=self.generate_report_batch).pack(side="left")
+        ttk.Button(buttons, text="Зафиксировать выбранные", command=self.fix_report_batch).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Отправить выбранные", command=self.send_report_batch).pack(side="left")
+        ttk.Button(buttons, text="Предпросмотр", command=self.preview_batch_owner).pack(side="left", padx=6)
+        self.batch_tree = self._tree(
+            frame,
+            [("owner", "Собственник"), ("objects", "Объектов"), ("income", "Доход"),
+             ("owner_total", "Собственнику"), ("contact", "Контакт"), ("status", "Статус"),
+             ("issues", "Проблем"), ("closure", "Версия"), ("delivery", "Отправка")],
+            [200, 70, 110, 115, 220, 135, 75, 70, 100],
+        )
+        self.batch_tree.configure(selectmode="extended")
+        self.batch_tree.bind("<Double-1>", lambda event: self.preview_batch_owner())
 
     def _owners_tab(self):
         frame = self._tab("Собственники")
@@ -487,6 +536,27 @@ class App(tk.Tk):
         value = str(self.control_tree.item(selected[0], "values")[1]).lstrip("│ ").strip()
         return int(value) if value.isdigit() else None
 
+    def remember_navigation(self):
+        self.navigation_history.append({
+            "search": self.search_var.get(), "start": self.from_var.get(), "end": self.to_var.get(),
+            "owner": self.owner_var.get(), "property": self.property_var.get(),
+            "tab": self.notebook.index(self.notebook.select()),
+        })
+
+    def go_back(self):
+        if not self.navigation_history:
+            self.status_var.set("История переходов пуста")
+            return
+        state = self.navigation_history.pop()
+        self.search_var.set(state["search"])
+        self.from_var.set(state["start"])
+        self.to_var.set(state["end"])
+        self.owner_var.set(state["owner"])
+        self.update_property_values()
+        self.property_var.set(state["property"])
+        self.refresh_all()
+        self.notebook.select(state["tab"])
+
     def open_anomaly_target(self, tab_index):
         booking_id = self.selected_anomaly_booking()
         if not booking_id:
@@ -496,6 +566,7 @@ class App(tk.Tk):
         if not booking:
             messagebox.showinfo("Контроль", "Бронь не найдена. Синхронизируйте данные")
             return
+        self.remember_navigation()
         self.search_var.set(str(booking_id))
         self.owner_var.set("Все собственники")
         self.update_property_values()
@@ -540,6 +611,51 @@ class App(tk.Tk):
         PaymentDialog(self, self.db, payment)
         self.refresh_all()
 
+    def conduct_anomaly_payments(self):
+        booking_id = self.selected_anomaly_booking()
+        if not booking_id:
+            return
+        for payment in self.db.list_payments():
+            if payment["booking_id"] == booking_id:
+                self.db.set_payment_reviewed(payment["fingerprint"], True)
+        self.refresh_all()
+
+    def snooze_anomaly(self):
+        booking_id = self.selected_anomaly_booking()
+        if not booking_id:
+            return
+        selected = self.control_tree.selection()
+        anomaly_type = self.control_tree.item(selected[0], "values")[0]
+        until = (datetime.now().astimezone() + timedelta(days=7)).isoformat(timespec="seconds")
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self.db.connect() as conn:
+            conn.execute(
+                """INSERT INTO anomaly_snoozes(anomaly_type, booking_id, until, created_at)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(anomaly_type, booking_id)
+                   DO UPDATE SET until = excluded.until, created_at = excluded.created_at""",
+                (anomaly_type, booking_id, until, now),
+            )
+        self.refresh_all()
+
+    def assign_anomaly_responsible(self):
+        booking_id = self.selected_anomaly_booking()
+        if not booking_id:
+            return
+        name = simpledialog.askstring("Ответственный", "ФИО или имя ответственного:", parent=self)
+        if name and name.strip():
+            self.db.assign_responsible([booking_id], name)
+            self.refresh_all()
+
+    def open_search_suggestion(self):
+        booking_id = getattr(self, "suggested_booking_id", None)
+        if not booking_id:
+            messagebox.showinfo("Исправление", "Введите в поиск ID, гостя или сумму проблемной брони")
+            return
+        payment = next((x for x in self.db.list_payments() if x["booking_id"] == booking_id), None)
+        if payment:
+            PaymentDialog(self, self.db, payment)
+            self.refresh_all()
+
     def _refresh_report_history(self):
         self.closures_tree.delete(*self.closures_tree.get_children())
         for item in list_closures(self.db):
@@ -554,6 +670,75 @@ class App(tk.Tk):
                 item["id"], item["owner_name"], item["channel"], item["recipient"],
                 item["status"], item["created_at"], item["error"],
             ))
+
+    def _refresh_report_batch(self, start, end):
+        self.batch_tree.delete(*self.batch_tree.get_children())
+        self.batch_rows = owner_batch_rows(self.db, start, end)
+        latest_deliveries = {}
+        for delivery in list_deliveries(self.db):
+            if delivery["owner_id"] not in latest_deliveries:
+                latest_deliveries[delivery["owner_id"]] = delivery["status"]
+        for row in self.batch_rows:
+            owner = row["owner"]
+            data = row["data"]
+            self.batch_tree.insert("", "end", iid=str(owner["id"]), values=(
+                owner["full_name"], len(row["properties"]), fmt_money(data["income"]),
+                fmt_money(data["owner_total"]), row["contact"] or "—", row["status"], len(row["issues"]),
+                row["closure"]["version"] if row["closure"] else "—",
+                latest_deliveries.get(owner["id"], "—"),
+            ))
+
+    def selected_batch_rows(self):
+        selected = self.batch_tree.selection()
+        return [row for row in self.batch_rows if str(row["owner"]["id"]) in selected]
+
+    def generate_report_batch(self):
+        try:
+            start, end = self.validate_period()
+            paths = generate_owner_reports(self.db, self.batch_rows, ROOT)
+            self.status_var.set(f"Сформировано отчётов: {len(paths)}")
+            messagebox.showinfo("Пакет отчётов", f"Сформировано: {len(paths)}\nПапка: {ROOT / 'отчеты' / 'Пакеты' / f'{start}_{end}'}")
+        except Exception as exc:
+            messagebox.showerror("Пакет отчётов", str(exc))
+
+    def fix_report_batch(self):
+        rows = self.selected_batch_rows()
+        if not rows:
+            messagebox.showinfo("Пакет отчётов", "Выберите собственников")
+            return
+        try:
+            result = fix_owner_reports(self.db, rows, ROOT)
+            self.refresh_all()
+            messagebox.showinfo("Пакет отчётов", f"Зафиксировано отчётов: {len(result)}")
+        except Exception as exc:
+            messagebox.showerror("Пакет отчётов", str(exc))
+
+    def send_report_batch(self):
+        rows = self.selected_batch_rows()
+        if not rows:
+            messagebox.showinfo("Пакет отчётов", "Выберите собственников")
+            return
+        names = ", ".join(row["owner"]["full_name"] for row in rows)
+        if not messagebox.askyesno("Пакетная отправка", f"Отправить выбранные зафиксированные отчёты?\n{names}"):
+            return
+        try:
+            results = send_owner_reports(self.db, rows)
+            self.refresh_all()
+            messagebox.showinfo("Пакетная отправка", "\n".join(
+                f"{row['owner']['full_name']}: {results[row['owner']['id']]}" for row in rows
+            ))
+        except Exception as exc:
+            messagebox.showerror("Пакетная отправка", str(exc))
+
+    def preview_batch_owner(self):
+        rows = self.selected_batch_rows()
+        if len(rows) != 1:
+            messagebox.showinfo("Предпросмотр", "Выберите одного собственника")
+            return
+        self.owner_var.set(rows[0]["owner"]["full_name"])
+        self.update_property_values()
+        self.property_var.set("Все объекты")
+        self.preview_owner()
 
     def _refresh_owners(self):
         self.owners_tree.delete(*self.owners_tree.get_children())
@@ -720,6 +905,7 @@ class App(tk.Tk):
         self._refresh_bank()
         self._refresh_control(start, end)
         self._refresh_report_history()
+        self._refresh_report_batch(start, end)
 
     def _refresh_tasks(self, start, end):
         counts = task_counts(self.db, start, end, self.current_anomalies)
@@ -729,6 +915,16 @@ class App(tk.Tk):
         self.task_vars["bank_unmatched"].set(f"Банк: {counts['bank_unmatched']}")
         self.task_vars["sync_error"].set(
             "Повторить синхронизацию — ошибка" if counts["sync_error"] else "Синхронизация: успешно"
+        )
+        query = self.search_var.get().strip().casefold()
+        self.suggested_booking_id = None
+        if query:
+            for booking in self.db.list_booking_reviews(start=start, end=end):
+                if query in json.dumps(booking, ensure_ascii=False, default=str).casefold():
+                    self.suggested_booking_id = booking["id"]
+                    break
+        self.task_vars["suggestion"].set(
+            f"Исправить {self.suggested_booking_id}" if self.suggested_booking_id else "Исправление"
         )
 
     def _refresh_summary(self, start, end, property_id, owner_name):
@@ -752,12 +948,14 @@ class App(tk.Tk):
 
     def _refresh_bookings(self, start, end, property_id, owner_name):
         self.bookings_tree.delete(*self.bookings_tree.get_children())
+        payment_groups = self.db.payments_by_booking()
         for item in self.db.list_bookings(property_id=property_id, start=start, end=end, owner_name=owner_name,
                                           include_local_deleted=True):
             if not self._matches(item):
                 continue
-            advance = self.db.advance_info(item["id"])
-            state = financial_state(self.db, item["id"])
+            payments = payment_groups.get(item["id"], [])
+            advance = self.db.advance_info(item["id"], payments, item)
+            state = financial_state(self.db, item["id"], payments, advance, item)
             if advance["expected"]:
                 advance_values = (
                     fmt_money(advance["expected"]), fmt_money(advance["received"]),
@@ -775,7 +973,7 @@ class App(tk.Tk):
                     item["source"], item["effective_nights"], fmt_money(item["gross_amount"]),
                     fmt_money(item["platform_commission"]), fmt_money(item["net_amount"]),
                     *advance_values, state["status"], fmt_money(state["debt"]),
-                    fmt_money(state["overpayment"]), fmt_money(state["deposit"]),
+                    fmt_money(state["overpayment"]), fmt_money(state["deposit"]), item["responsible"],
                 ),
             )
 
@@ -1028,6 +1226,34 @@ class App(tk.Tk):
         self.refresh_all()
         messagebox.showerror("Синхронизация", error)
 
+    def show_payment_tooltip(self, event):
+        row = self.payments_tree.identify_row(event.y)
+        if not row:
+            self.hide_tooltip()
+            return
+        if self.tooltip_row == row and self.tooltip:
+            return
+        tags = self.payments_tree.item(row, "tags")
+        text = (
+            "Локально удалена; не участвует в расчётах" if "local_deleted" in tags
+            else "Есть нерешённая сверка" if "attention" in tags
+            else "Проверен и проведён" if "reviewed" in tags
+            else "Новый или ещё не проверенный платёж"
+        )
+        self.hide_tooltip()
+        self.tooltip = tk.Toplevel(self)
+        self.tooltip.wm_overrideredirect(True)
+        self.tooltip.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 12}")
+        tk.Label(self.tooltip, text=text, bg="#FFFFE0", relief="solid", borderwidth=1,
+                 padx=8, pady=5).pack()
+        self.tooltip_row = row
+
+    def hide_tooltip(self):
+        self.tooltip_row = None
+        if self.tooltip:
+            self.tooltip.destroy()
+            self.tooltip = None
+
     def edit_payment(self):
         selected = self.payments_tree.selection()
         if len(selected) != 1:
@@ -1049,6 +1275,13 @@ class App(tk.Tk):
                 self.db.set_payment_reviewed(fingerprint, not item["reviewed"])
         self.refresh_all()
         self.status_var.set(f"Обновлено платежей: {len(selected)}. Изменения сохранены локально")
+
+    def edit_selected_payments(self):
+        selected = self.payments_tree.selection()
+        if not selected:
+            messagebox.showinfo("Массовое редактирование", "Выберите платежи")
+            return
+        MassPaymentDialog(self, list(selected))
 
     def _toggle_local_deleted(self, tree, record_type):
         selected = tree.selection()
@@ -1412,6 +1645,76 @@ class ModernTreeview(ttk.Treeview):
         self._sort_state[column] = "desc" if reverse else "asc"
         self._last_sort_column = column
 
+    def configure_layout(self, db, tree_id):
+        self.layout_db = db
+        self.tree_id = tree_id
+        self.load_layout()
+        self.bind("<Button-3>", self.show_heading_menu)
+
+    def load_layout(self):
+        with self.layout_db.connect() as conn:
+            row = conn.execute("SELECT * FROM table_layouts WHERE tree_id = ?", (self.tree_id,)).fetchone()
+        if not row:
+            return
+        try:
+            columns = json.loads(row["columns_json"])
+            widths = json.loads(row["widths_json"])
+            if columns and set(columns).issubset(set(self["columns"])):
+                self.configure(displaycolumns=columns)
+                for column, width in widths.items():
+                    self.column(column, width=int(width))
+        except (ValueError, tk.TclError):
+            return
+
+    def save_layout(self):
+        if not hasattr(self, "layout_db"):
+            return
+        columns = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        widths = {column: self.column(column, "width") for column in self["columns"]}
+        with self.layout_db.connect() as conn:
+            conn.execute(
+                """INSERT INTO table_layouts(tree_id, columns_json, widths_json) VALUES (?, ?, ?)
+                   ON CONFLICT(tree_id) DO UPDATE SET columns_json = excluded.columns_json,
+                   widths_json = excluded.widths_json""",
+                (self.tree_id, json.dumps(columns), json.dumps(widths)),
+            )
+
+    def show_heading_menu(self, event):
+        if self.identify_region(event.x, event.y) != "heading":
+            return
+        column_index = int(self.identify_column(event.x).lstrip("#")) - 1
+        displayed = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        if column_index < 0 or column_index >= len(displayed):
+            return
+        column = displayed[column_index]
+        menu = tk.Menu(self, tearoff=False)
+        menu.add_command(label="Скрыть столбец", command=lambda: self.hide_column(column))
+        menu.add_command(label="Переместить влево", command=lambda: self.move_column(column, -1))
+        menu.add_command(label="Переместить вправо", command=lambda: self.move_column(column, 1))
+        menu.add_separator()
+        menu.add_command(label="Показать все столбцы", command=self.reset_columns)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def hide_column(self, column):
+        displayed = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        if len(displayed) > 1 and column in displayed:
+            displayed.remove(column)
+            self.configure(displaycolumns=displayed)
+            self.save_layout()
+
+    def move_column(self, column, offset):
+        displayed = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        index = displayed.index(column)
+        target = index + offset
+        if 0 <= target < len(displayed):
+            displayed[index], displayed[target] = displayed[target], displayed[index]
+            self.configure(displaycolumns=displayed)
+            self.save_layout()
+
+    def reset_columns(self):
+        self.configure(displaycolumns=list(self["columns"]))
+        self.save_layout()
+
 
 class DateEntry(ttk.Frame):
     def __init__(self, parent, textvariable, on_select=None):
@@ -1742,6 +2045,15 @@ class SettingsDialog(Modal):
                    command=lambda: RulesDialog(self.master)).grid(
             row=8, column=0, columnspan=2, sticky="ew", pady=(8, 0)
         )
+        ttk.Label(self.body, text="Плотность таблиц").grid(row=9, column=0, sticky="w", pady=(12, 0))
+        current_density = self.master.db.get_meta("table_density", "normal")
+        self.density = tk.StringVar(value={"compact": "Компактный", "normal": "Обычный", "large": "Крупный"}[current_density])
+        density_box = ttk.Combobox(self.body, textvariable=self.density, state="readonly",
+                                   values=("Компактный", "Обычный", "Крупный"), width=20)
+        density_box.grid(row=9, column=1, sticky="e", pady=(12, 0))
+        density_box.bind("<<ComboboxSelected>>", lambda event: self.master.set_density(
+            {"Компактный": "compact", "Обычный": "normal", "Крупный": "large"}[self.density.get()]
+        ))
 
     def save(self):
         try:

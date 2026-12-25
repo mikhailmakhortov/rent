@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 import os
 from pathlib import Path
 import tkinter as tk
@@ -268,10 +268,13 @@ class RulesDialog(FeatureModal):
         self.notebook.pack(fill="both", expand=True)
         self.commission_tab = ttk.Frame(self.notebook, padding=10)
         self.control_tab = ttk.Frame(self.notebook, padding=10)
+        self.custom_tab = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.commission_tab, text="Комиссии площадок")
         self.notebook.add(self.control_tab, text="Правила контроля")
+        self.notebook.add(self.custom_tab, text="Мои правила")
         self.build_commission_tab()
         self.build_control_tab()
+        self.build_custom_tab()
 
     def build_commission_tab(self):
         self.commission_tree = ttk.Treeview(
@@ -393,3 +396,178 @@ class RulesDialog(FeatureModal):
             )
         self.refresh_control()
         self.parent.refresh_all()
+
+    def build_custom_tab(self):
+        self.custom_tree = ttk.Treeview(
+            self.custom_tab,
+            columns=("id", "name", "scope", "field", "operator", "threshold", "enabled"),
+            show="headings",
+        )
+        for key, title, width in (("id", "ID", 40), ("name", "Название", 190), ("scope", "Записи", 90),
+                                  ("field", "Поле", 150), ("operator", "Условие", 80),
+                                  ("threshold", "Порог", 90), ("enabled", "Включено", 80)):
+            self.custom_tree.heading(key, text=title)
+            self.custom_tree.column(key, width=width, anchor="w")
+        self.custom_tree.pack(fill="both", expand=True)
+        self.custom_tree.bind("<<TreeviewSelect>>", lambda event: self.load_custom_rule())
+        form = ttk.Frame(self.custom_tab)
+        form.pack(fill="x", pady=8)
+        self.custom_id = None
+        self.custom_name = tk.StringVar()
+        self.custom_scope = tk.StringVar(value="booking")
+        self.custom_field = tk.StringVar(value="gross_amount")
+        self.custom_operator = tk.StringVar(value=">")
+        self.custom_threshold = tk.StringVar()
+        self.custom_source = tk.StringVar()
+        self.custom_property = tk.StringVar(value="Все объекты")
+        self.custom_message = tk.StringVar()
+        rows = [
+            (0, "Название", self.custom_name),
+            (1, "Поле", self.custom_field),
+            (1, "Порог", self.custom_threshold),
+            (2, "Источник (необязательно)", self.custom_source),
+            (3, "Текст предупреждения", self.custom_message),
+        ]
+        for row, label, variable in rows:
+            ttk.Label(form, text=label).grid(row=row * 2, column=0, sticky="w")
+            ttk.Entry(form, textvariable=variable, width=45).grid(row=row * 2 + 1, column=0, columnspan=3, sticky="ew", padx=4)
+        ttk.Label(form, text="Тип записей").grid(row=0, column=3)
+        ttk.Combobox(form, textvariable=self.custom_scope, state="readonly", values=("booking", "payment"), width=14).grid(row=1, column=3)
+        ttk.Label(form, text="Условие").grid(row=2, column=3)
+        ttk.Combobox(form, textvariable=self.custom_operator, state="readonly",
+                     values=(">", ">=", "<", "<=", "=", "empty", "not_empty"), width=14).grid(row=3, column=3)
+        ttk.Label(form, text="Объект").grid(row=4, column=3)
+        self.custom_property_box = ttk.Combobox(form, textvariable=self.custom_property, state="readonly", width=20)
+        self.custom_property_box.grid(row=5, column=3)
+        buttons = ttk.Frame(self.custom_tab)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Новое", command=self.new_custom_rule).pack(side="left")
+        ttk.Button(buttons, text="Сохранить", style="Accent.TButton", command=self.save_custom_rule).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Включить / выключить", command=self.toggle_custom_rule).pack(side="left")
+        ttk.Button(buttons, text="Удалить", command=self.delete_custom_rule).pack(side="left", padx=6)
+        self.refresh_custom_rules()
+
+    def refresh_custom_rules(self):
+        self.custom_tree.delete(*self.custom_tree.get_children())
+        properties = self.db.list_properties(active_only=True)
+        self.custom_property_box["values"] = ["Все объекты"] + [x["name"] for x in properties]
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT * FROM custom_rules ORDER BY name").fetchall()
+        for row in rows:
+            self.custom_tree.insert("", "end", iid=str(row["id"]), values=(
+                row["id"], row["name"], row["scope_type"], row["field"], row["operator"],
+                row["threshold"], "Да" if row["enabled"] else "Нет",
+            ))
+
+    def new_custom_rule(self):
+        self.custom_id = None
+        for variable in (self.custom_name, self.custom_threshold, self.custom_source, self.custom_message):
+            variable.set("")
+        self.custom_scope.set("booking")
+        self.custom_field.set("gross_amount")
+        self.custom_operator.set(">")
+        self.custom_property.set("Все объекты")
+
+    def load_custom_rule(self):
+        selected = self.custom_tree.selection()
+        if not selected:
+            return
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM custom_rules WHERE id = ?", (int(selected[0]),)).fetchone()
+        self.custom_id = row["id"]
+        self.custom_name.set(row["name"])
+        self.custom_scope.set(row["scope_type"])
+        self.custom_field.set(row["field"])
+        self.custom_operator.set(row["operator"])
+        self.custom_threshold.set(row["threshold"])
+        self.custom_source.set(row["source"])
+        self.custom_message.set(row["message"])
+        prop = self.db.get_property(row["property_id"]) if row["property_id"] else None
+        self.custom_property.set(prop["name"] if prop else "Все объекты")
+
+    def save_custom_rule(self):
+        try:
+            if not self.custom_name.get().strip() or not self.custom_message.get().strip():
+                raise ValueError("Укажите название и текст предупреждения")
+            property_id = None
+            if self.custom_property.get() != "Все объекты":
+                property_id = self.db.find_property(self.custom_property.get())["id"]
+            values = (
+                self.custom_name.get().strip(), self.custom_scope.get(), self.custom_field.get().strip(),
+                self.custom_operator.get(), self.custom_threshold.get().strip(), property_id,
+                self.custom_source.get().strip(), self.custom_message.get().strip(),
+            )
+            with self.db.connect() as conn:
+                if self.custom_id:
+                    conn.execute(
+                        """UPDATE custom_rules SET name = ?, scope_type = ?, field = ?, operator = ?,
+                           threshold = ?, property_id = ?, source = ?, message = ? WHERE id = ?""",
+                        values + (self.custom_id,),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO custom_rules(name, scope_type, field, operator, threshold,
+                           property_id, source, message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        values,
+                    )
+            self.refresh_custom_rules()
+            self.parent.refresh_all()
+        except Exception as exc:
+            messagebox.showerror("Моё правило", str(exc), parent=self)
+
+    def toggle_custom_rule(self):
+        selected = self.custom_tree.selection()
+        if selected:
+            with self.db.connect() as conn:
+                conn.execute("UPDATE custom_rules SET enabled = 1 - enabled WHERE id = ?", (int(selected[0]),))
+            self.refresh_custom_rules()
+            self.parent.refresh_all()
+
+    def delete_custom_rule(self):
+        if self.custom_id and messagebox.askyesno("Удаление", "Удалить пользовательское правило?", parent=self):
+            with self.db.connect() as conn:
+                conn.execute("DELETE FROM custom_rules WHERE id = ?", (self.custom_id,))
+            self.new_custom_rule()
+            self.refresh_custom_rules()
+            self.parent.refresh_all()
+
+
+class MassPaymentDialog(FeatureModal):
+    def __init__(self, parent, fingerprints):
+        super().__init__(parent, "Массовое редактирование платежей")
+        self.fingerprints = fingerprints
+        ttk.Label(self.body, text=f"Выбрано платежей: {len(fingerprints)}").grid(row=0, column=0, columnspan=2, sticky="w")
+        self.invoice = self.field(1, "Новый счёт (необязательно)")
+        self.comment = self.field(2, "Новый комментарий (необязательно)")
+        ttk.Label(self.body, text="Проведение").grid(row=3, column=0, sticky="w")
+        self.reviewed = tk.StringVar(value="Не менять")
+        ttk.Combobox(self.body, textvariable=self.reviewed, state="readonly",
+                     values=("Не менять", "Проведено", "Не проведено"), width=39).grid(row=3, column=1)
+        ttk.Button(self.body, text="Применить", style="Accent.TButton", command=self.save).grid(
+            row=4, column=1, sticky="e", pady=8
+        )
+
+    def save(self):
+        try:
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            with self.db.connect() as conn:
+                for fingerprint in self.fingerprints:
+                    if self.invoice.get().strip():
+                        conn.execute(
+                            "UPDATE payments SET invoice_name = ?, edited = 1, edited_at = ? WHERE fingerprint = ?",
+                            (self.invoice.get().strip(), now, fingerprint),
+                        )
+                    if self.comment.get().strip():
+                        conn.execute(
+                            "UPDATE payments SET comment = ?, edited = 1, edited_at = ? WHERE fingerprint = ?",
+                            (self.comment.get().strip(), now, fingerprint),
+                        )
+                    if self.reviewed.get() != "Не менять":
+                        conn.execute(
+                            "UPDATE payments SET reviewed = ?, reviewed_at = ? WHERE fingerprint = ?",
+                            (int(self.reviewed.get() == "Проведено"), now, fingerprint),
+                        )
+            self.parent.refresh_all()
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Массовое редактирование", str(exc), parent=self)

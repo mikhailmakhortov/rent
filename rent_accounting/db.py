@@ -150,6 +150,7 @@ class Database:
                     guest_name TEXT DEFAULT '',
                     guest_phone TEXT DEFAULT '',
                     manager TEXT DEFAULT '',
+                    responsible TEXT DEFAULT '',
                     notes TEXT DEFAULT '',
                     list_hash TEXT,
                     detail_synced_at TEXT,
@@ -299,6 +300,31 @@ class Database:
                     title TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS custom_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    scope_type TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    threshold TEXT DEFAULT '',
+                    property_id INTEGER,
+                    source TEXT DEFAULT '',
+                    message TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS anomaly_snoozes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    anomaly_type TEXT NOT NULL,
+                    booking_id INTEGER NOT NULL,
+                    until TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(anomaly_type, booking_id)
+                );
+                CREATE TABLE IF NOT EXISTS table_layouts (
+                    tree_id TEXT PRIMARY KEY,
+                    columns_json TEXT NOT NULL,
+                    widths_json TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS sync_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     started_at TEXT NOT NULL,
@@ -327,6 +353,7 @@ class Database:
             for name, definition in (
                 ("additional_amount", "REAL NOT NULL DEFAULT 0"),
                 ("local_deleted", "INTEGER NOT NULL DEFAULT 0"),
+                ("responsible", "TEXT DEFAULT ''"),
                 ("edited", "INTEGER NOT NULL DEFAULT 0"),
                 ("edited_at", "TEXT"),
                 ("site_gross_amount", "REAL"),
@@ -552,6 +579,13 @@ class Database:
                 owner_id = None
             conn.execute("UPDATE properties SET owner_id = ? WHERE id = ?", (owner_id, property_id))
 
+    def assign_responsible(self, booking_ids, responsible):
+        with self.connect() as conn:
+            conn.executemany(
+                "UPDATE bookings SET responsible = ? WHERE id = ?",
+                [(responsible.strip(), booking_id) for booking_id in booking_ids],
+            )
+
     def booking_hash(self, item):
         return hashlib.sha256(canonical_json(item).encode("utf-8")).hexdigest()
 
@@ -734,13 +768,20 @@ class Database:
                 (booking_id, now, canonical_json({"deposit_amount": amount})),
             )
 
-    def advance_info(self, booking_id):
-        booking = self.get_booking(booking_id)
+    def payments_by_booking(self):
+        grouped = {}
+        for payment in self.list_payments():
+            grouped.setdefault(payment["booking_id"], []).append(payment)
+        return grouped
+
+    def advance_info(self, booking_id, payments=None, booking=None):
+        booking = booking or self.get_booking(booking_id)
         if not booking:
             raise ValueError("Бронь не найдена")
         expected = money(booking["expected_advance_amount"])
         expected_date = booking["expected_advance_date"]
-        payments = [x for x in self.list_payments() if x["booking_id"] == booking_id]
+        if payments is None:
+            payments = [x for x in self.list_payments() if x["booking_id"] == booking_id]
         advance_payments = [
             x for x in payments if x["paid_at"][:10] <= booking["checkin"]
         ]
