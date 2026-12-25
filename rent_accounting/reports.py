@@ -14,6 +14,9 @@ MONTHS_RU = (
 )
 HEADER_FILL = PatternFill("solid", fgColor="D9EAF7")
 TOTAL_FILL = PatternFill("solid", fgColor="E2F0D9")
+REVIEWED_FILL = PatternFill("solid", fgColor="DCFCE7")
+PENDING_FILL = PatternFill("solid", fgColor="FEF3C7")
+NEW_FILL = PatternFill(fill_type=None)
 THIN = Side(style="thin", color="B7B7B7")
 BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 MONEY_FORMAT = '#,##0.00 ₽'
@@ -139,9 +142,9 @@ def export_summary(db, month, path, start=None, end=None, property_id=None, owne
     style_table(ws)
     payment_rows = db.list_payments(month, start=start, end=end, property_id=property_id, owner_name=owner_name)
     for row_number, item in enumerate(payment_rows, 2):
-        color = "B45309" if item["needs_attention"] else "16A34A" if item["reviewed"] else "475569"
+        fill = PENDING_FILL if item["needs_attention"] else REVIEWED_FILL if item["reviewed"] else NEW_FILL
         for cell in ws[row_number]:
-            cell.font = Font(color=color)
+            cell.fill = fill
     for row in ws.iter_rows(min_row=2, min_col=6, max_col=8):
         for cell in row:
             cell.number_format = MONEY_FORMAT

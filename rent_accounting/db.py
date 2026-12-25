@@ -808,9 +808,9 @@ class Database:
         fingerprint = self.payment_fingerprint(item, occurrence)
         with self.connect() as conn:
             natural_rows = conn.execute(
-                """SELECT fingerprint FROM payments WHERE booking_id = ? AND invoice_id IS ?
+                """SELECT fingerprint FROM payments WHERE booking_id = ?
                    AND json_extract(raw_json, '$.paid_at') = ? ORDER BY fingerprint""",
-                (event.get("id"), invoice.get("id"), item.get("paid_at")),
+                (event.get("id"), item.get("paid_at")),
             ).fetchall()
             if natural_rows:
                 fingerprint = natural_rows[min(occurrence, len(natural_rows) - 1)]["fingerprint"]

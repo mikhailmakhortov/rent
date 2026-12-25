@@ -276,9 +276,9 @@ class App(tk.Tk):
         ttk.Label(buttons, text="Чистый доход = по сайту − комиссия").pack(side="left", padx=12)
         legend = ttk.Frame(frame)
         legend.pack(fill="x", pady=(2, 6))
-        ttk.Label(legend, text="Новые / не проверенные", foreground="#475569").pack(side="left")
-        ttk.Label(legend, text="Проведено", foreground="#16A34A").pack(side="left", padx=12)
-        ttk.Label(legend, text="Требуют внимания", foreground="#B45309").pack(side="left")
+        tk.Label(legend, text="Новые / не проверенные", bg="#F4F7FB", fg="#172B4D", padx=8).pack(side="left")
+        tk.Label(legend, text="Проведено", bg="#DCFCE7", fg="#172B4D", padx=8).pack(side="left", padx=12)
+        tk.Label(legend, text="Требуют внимания", bg="#FEF3C7", fg="#172B4D", padx=8).pack(side="left")
         self.payments_totals_var = tk.StringVar()
         ttk.Label(legend, textvariable=self.payments_totals_var, font=("Segoe UI Semibold", 10)).pack(side="right")
         self.payments_tree = self._tree(
@@ -289,9 +289,9 @@ class App(tk.Tk):
              ("comment", "Комментарий")],
             [140, 85, 160, 145, 105, 90, 90, 95, 70, 70, 180],
         )
-        self.payments_tree.tag_configure("new", background="#FFFFFF", foreground="#475569")
-        self.payments_tree.tag_configure("reviewed", background="#FFFFFF", foreground="#16A34A")
-        self.payments_tree.tag_configure("attention", background="#FFFFFF", foreground="#B45309")
+        self.payments_tree.tag_configure("new", background="#FFFFFF", foreground="#172B4D")
+        self.payments_tree.tag_configure("reviewed", background="#DCFCE7", foreground="#172B4D")
+        self.payments_tree.tag_configure("attention", background="#FEF3C7", foreground="#172B4D")
         self.payments_tree.configure(selectmode="extended")
         self.payments_tree.bind("<Double-1>", lambda event: self.edit_payment())
 
