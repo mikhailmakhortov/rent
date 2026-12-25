@@ -22,6 +22,19 @@ class FeatureModal(tk.Toplevel):
         self.grab_set()
         self.body = ttk.Frame(self, padding=14)
         self.body.pack(fill="both", expand=True)
+        self.after_idle(self.fit_to_screen)
+
+    def fit_to_screen(self):
+        self.update_idletasks()
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        width = min(max(self.winfo_width(), self.winfo_reqwidth()), screen_width - 40)
+        height = min(max(self.winfo_height(), self.winfo_reqheight()), screen_height - 80)
+        width = max(420, width)
+        height = max(300, height)
+        x = max(0, (screen_width - width) // 2)
+        y = max(0, (screen_height - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     def field(self, row, label, value=""):
         ttk.Label(self.body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
@@ -263,7 +276,8 @@ class BackupManagerDialog(FeatureModal):
 class RulesDialog(FeatureModal):
     def __init__(self, parent):
         super().__init__(parent, "Правила контроля и комиссии")
-        self.geometry("900x600")
+        self.geometry("1100x760")
+        self.minsize(1000, 700)
         self.notebook = ttk.Notebook(self.body)
         self.notebook.pack(fill="both", expand=True)
         self.commission_tab = ttk.Frame(self.notebook, padding=10)
@@ -408,6 +422,7 @@ class RulesDialog(FeatureModal):
                                   ("threshold", "Порог", 90), ("enabled", "Включено", 80)):
             self.custom_tree.heading(key, text=title)
             self.custom_tree.column(key, width=width, anchor="w")
+        self.custom_tree.configure(height=12)
         self.custom_tree.pack(fill="both", expand=True)
         self.custom_tree.bind("<<TreeviewSelect>>", lambda event: self.load_custom_rule())
         form = ttk.Frame(self.custom_tab)
@@ -421,24 +436,33 @@ class RulesDialog(FeatureModal):
         self.custom_source = tk.StringVar()
         self.custom_property = tk.StringVar(value="Все объекты")
         self.custom_message = tk.StringVar()
-        rows = [
-            (0, "Название", self.custom_name),
-            (1, "Поле", self.custom_field),
-            (1, "Порог", self.custom_threshold),
-            (2, "Источник (необязательно)", self.custom_source),
-            (3, "Текст предупреждения", self.custom_message),
-        ]
-        for row, label, variable in rows:
-            ttk.Label(form, text=label).grid(row=row * 2, column=0, sticky="w")
-            ttk.Entry(form, textvariable=variable, width=45).grid(row=row * 2 + 1, column=0, columnspan=3, sticky="ew", padx=4)
-        ttk.Label(form, text="Тип записей").grid(row=0, column=3)
-        ttk.Combobox(form, textvariable=self.custom_scope, state="readonly", values=("booking", "payment"), width=14).grid(row=1, column=3)
-        ttk.Label(form, text="Условие").grid(row=2, column=3)
+        for column in range(4):
+            form.columnconfigure(column, weight=1)
+        entries = (
+            (0, 0, "Название", self.custom_name),
+            (0, 1, "Поле", self.custom_field),
+            (0, 3, "Порог", self.custom_threshold),
+            (1, 1, "Источник (необязательно)", self.custom_source),
+        )
+        for row, column, label, variable in entries:
+            ttk.Label(form, text=label).grid(row=row * 2, column=column, sticky="w", padx=4)
+            ttk.Entry(form, textvariable=variable).grid(row=row * 2 + 1, column=column, sticky="ew", padx=4)
+        ttk.Label(form, text="Условие").grid(row=0, column=2, sticky="w", padx=4)
         ttk.Combobox(form, textvariable=self.custom_operator, state="readonly",
-                     values=(">", ">=", "<", "<=", "=", "empty", "not_empty"), width=14).grid(row=3, column=3)
-        ttk.Label(form, text="Объект").grid(row=4, column=3)
-        self.custom_property_box = ttk.Combobox(form, textvariable=self.custom_property, state="readonly", width=20)
-        self.custom_property_box.grid(row=5, column=3)
+                     values=(">", ">=", "<", "<=", "=", "empty", "not_empty")).grid(
+            row=1, column=2, sticky="ew", padx=4
+        )
+        ttk.Label(form, text="Тип записей").grid(row=2, column=0, sticky="w", padx=4)
+        ttk.Combobox(form, textvariable=self.custom_scope, state="readonly", values=("booking", "payment")).grid(
+            row=3, column=0, sticky="ew", padx=4
+        )
+        ttk.Label(form, text="Объект").grid(row=2, column=2, sticky="w", padx=4)
+        self.custom_property_box = ttk.Combobox(form, textvariable=self.custom_property, state="readonly")
+        self.custom_property_box.grid(row=3, column=2, sticky="ew", padx=4)
+        ttk.Label(form, text="Текст предупреждения").grid(row=4, column=0, sticky="w", padx=4)
+        ttk.Entry(form, textvariable=self.custom_message).grid(
+            row=5, column=0, columnspan=4, sticky="ew", padx=4
+        )
         buttons = ttk.Frame(self.custom_tab)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Новое", command=self.new_custom_rule).pack(side="left")

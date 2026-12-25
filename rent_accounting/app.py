@@ -2005,9 +2005,20 @@ class Modal(tk.Toplevel):
         self.title(title)
         self.transient(parent)
         self.grab_set()
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.body = ttk.Frame(self, padding=14)
         self.body.pack(fill="both", expand=True)
+        self.after_idle(self.fit_to_screen)
+
+    def fit_to_screen(self):
+        self.update_idletasks()
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        width = min(max(self.winfo_width(), self.winfo_reqwidth(), 460), screen_width - 40)
+        height = min(max(self.winfo_height(), self.winfo_reqheight(), 320), screen_height - 80)
+        x = max(0, (screen_width - width) // 2)
+        y = max(0, (screen_height - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     def field(self, row, label, value="", show=None):
         ttk.Label(self.body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
