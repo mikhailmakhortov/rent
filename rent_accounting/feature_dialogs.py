@@ -16,6 +16,10 @@ class FeatureModal(tk.Toplevel):
         self.db = parent.db
         self.title(title)
         self.transient(parent)
+        self.previous_grab = self.grab_current()
+        if self.previous_grab:
+            self.previous_grab.grab_release()
+        self.grab_set()
         self.body = ttk.Frame(self, padding=14)
         self.body.pack(fill="both", expand=True)
 
@@ -24,6 +28,15 @@ class FeatureModal(tk.Toplevel):
         variable = tk.StringVar(value=str(value))
         ttk.Entry(self.body, textvariable=variable, width=42).grid(row=row, column=1, sticky="ew", pady=5)
         return variable
+
+    def destroy(self):
+        previous = self.previous_grab
+        super().destroy()
+        try:
+            if previous and previous.winfo_exists():
+                previous.grab_set()
+        except tk.TclError:
+            pass
 
 
 class ReportPreviewDialog(FeatureModal):
