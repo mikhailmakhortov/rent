@@ -218,7 +218,6 @@ class App(tk.Tk):
         self._bank_tab()
         self._control_tab()
         self._report_history_tab()
-        self._report_batch_tab()
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(16, 7),
                   foreground="#475569").pack(fill="x", side="bottom")
 
@@ -390,7 +389,7 @@ class App(tk.Tk):
         self.expenses_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
 
     def _owner_tab(self):
-        frame = self._tab("Отчёт собственнику")
+        frame = self._tab("Отчёты")
         self.owner_info_var = tk.StringVar(value="Выберите объект и период")
         ttk.Label(frame, textvariable=self.owner_info_var, font=("Segoe UI", 11, "bold"), wraplength=1100).pack(anchor="w", pady=8)
         self.owner_detail_var = tk.StringVar()
@@ -412,6 +411,7 @@ class App(tk.Tk):
         )
         self.adjustments_tree.configure(height=7)
         ttk.Button(frame, text="Удалить выбранную корректировку", command=self.delete_adjustment).pack(anchor="w", pady=5)
+        self._report_batch_tab(frame)
 
     def _bank_tab(self):
         frame = self._tab("Банк")
@@ -470,8 +470,11 @@ class App(tk.Tk):
         )
         self.deliveries_tree.configure(height=7)
 
-    def _report_batch_tab(self):
-        frame = self._tab("Пакет отчётов")
+    def _report_batch_tab(self, parent=None):
+        frame = parent or self._tab("Пакет отчётов")
+        if parent:
+            ttk.Label(frame, text="Все собственники — пакетная обработка",
+                      font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(12, 0))
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=5)
         ttk.Button(buttons, text="Сформировать все", style="Accent.TButton",
@@ -486,7 +489,7 @@ class App(tk.Tk):
              ("issues", "Проблем"), ("closure", "Версия"), ("delivery", "Отправка")],
             [200, 70, 110, 115, 220, 135, 75, 70, 100],
         )
-        self.batch_tree.configure(selectmode="extended")
+        self.batch_tree.configure(selectmode="extended", height=8)
         self.batch_tree.bind("<Double-1>", lambda event: self.preview_batch_owner())
 
     def _owners_tab(self):
