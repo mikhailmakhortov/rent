@@ -654,7 +654,7 @@ class Database:
             needs_review = bool(
                 existing and existing["edited"] and (changes or existing["needs_review"])
             )
-            unread = 1 if not existing or changes else existing["is_unread"]
+            unread = 1 if not existing or existing["list_hash"] != list_hash else existing["is_unread"]
             conn.execute(
                 """INSERT INTO bookings(
                        id, property_id, property_name, status, is_deleted, created_at, updated_at,
@@ -895,8 +895,8 @@ class Database:
                    AND json_extract(raw_json, '$.paid_at') = ? ORDER BY fingerprint""",
                 (event.get("id"), item.get("paid_at")),
             ).fetchall()
-            if natural_rows:
-                fingerprint = natural_rows[min(occurrence, len(natural_rows) - 1)]["fingerprint"]
+            if occurrence < len(natural_rows):
+                fingerprint = natural_rows[occurrence]["fingerprint"]
             existing = conn.execute(
                 "SELECT raw_json, is_unread FROM payments WHERE fingerprint = ?", (fingerprint,)
             ).fetchone()

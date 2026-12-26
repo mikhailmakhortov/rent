@@ -875,7 +875,6 @@ class App(tk.Tk):
         owners = ["Все собственники"] + self.db.list_owners()
         self.owner_box["values"] = owners
         self.owner_var.set(current_owner if current_owner in owners else "Все собственники")
-        current = self.property_var.get()
         self.properties = self.db.list_properties(active_only=True)
         self.update_property_values()
         self.refresh_saved_filters()
@@ -1205,7 +1204,11 @@ class App(tk.Tk):
                 if client:
                     client.close()
                 self.watch_running = False
-                self.after(5 * 60 * 1000, self.background_watch)
+                try:
+                    if self.winfo_exists():
+                        self.after(5 * 60 * 1000, self.background_watch)
+                except tk.TclError:
+                    pass
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1302,6 +1305,7 @@ class App(tk.Tk):
         text = (
             "Локально удалена; не участвует в расчётах" if "local_deleted" in tags
             else "Есть нерешённая сверка" if "attention" in tags
+            else "Новая или изменённая запись; выделение снимается после просмотра" if "unread" in tags
             else "Проверен и проведён" if "reviewed" in tags
             else "Новый или ещё не проверенный платёж"
         )
@@ -1573,8 +1577,8 @@ class App(tk.Tk):
             self.refresh_all()
 
     def clear_local_data(self):
-        if self.sync_running:
-            messagebox.showerror("Очистка базы", "Дождитесь завершения синхронизации")
+        if self.sync_running or self.watch_running:
+            messagebox.showerror("Очистка базы", "Дождитесь завершения синхронизации или фоновой проверки")
             return
         answer = simpledialog.askstring(
             "Очистка локальной базы",
@@ -1593,6 +1597,8 @@ class App(tk.Tk):
             messagebox.showerror("Очистка базы", str(exc))
 
     def restore_selected_backup(self, backup_path):
+        if self.sync_running or self.watch_running:
+            raise ValueError("Дождитесь завершения синхронизации или фоновой проверки")
         database_path = self.db.path
         safety_copy = restore_backup(database_path, backup_path)
         self.db = Database(database_path)

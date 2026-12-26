@@ -179,7 +179,8 @@ def sync(db_path, credentials_path, start=None, end=None, payments_start=None, p
         notify("Чтение платежей…")
         occurrences = defaultdict(int)
         for item in client.iter_payments(payments_start, payments_end):
-            base = db.payment_fingerprint(item, 0)
+            event = item.get("event_calendar") or {}
+            base = (event.get("id"), item.get("paid_at"))
             occurrence = occurrences[base]
             occurrences[base] += 1
             db.upsert_payment(item, occurrence, datetime.now().astimezone().isoformat(timespec="seconds"))

@@ -16,7 +16,6 @@ def owner_batch_rows(db, start, end):
         if not properties:
             continue
         data = db.owner_report_data(owner["full_name"], start=start, end=end)
-        property_ids = {item["id"] for item in properties}
         booking_ids = {
             item["id"] for item in db.list_bookings(start=start, end=end, owner_name=owner["full_name"])
         }

@@ -1,8 +1,7 @@
 import argparse
 import getpass
 import logging
-from datetime import date, datetime
-from pathlib import Path
+from datetime import datetime
 
 from .app import CREDENTIALS_PATH, DB_PATH, ROOT
 from .db import Database

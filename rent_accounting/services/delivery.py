@@ -46,8 +46,10 @@ def send_email(config, credentials_path, recipient, report_path, text):
         subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=Path(report_path).name,
     )
-    with smtplib.SMTP(config["host"], int(config.get("port", 465)), timeout=30) as server:
-        if int(config.get("port", 465)) == 587:
+    port = int(config.get("port", 465))
+    smtp_class = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    with smtp_class(config["host"], port, timeout=30) as server:
+        if port == 587:
             server.starttls()
         server.login(username, password)
         server.send_message(message)

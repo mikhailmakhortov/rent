@@ -1,5 +1,4 @@
 import re
-from datetime import datetime
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -194,7 +193,6 @@ def export_owner_report(data, path):
     for item in data["expenses"]:
         ws.append([item["expense_date"], item["amount"], item["category"], item["comment"]])
     add_total_row(ws, "Итого расходы", (2,))
-    expense_total_cell = f"B{ws.max_row}"
     style_table(ws)
     for cell in ws["B"][1:]:
         cell.number_format = MONEY_FORMAT

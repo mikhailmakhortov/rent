@@ -13,7 +13,8 @@ def check_site_changes(db, client, start, end, payments_start, payments_end):
             result["bookings_changed"] += 1
     occurrences = defaultdict(int)
     for item in client.iter_payments(payments_start, payments_end):
-        base = db.payment_fingerprint(item, 0)
+        event = item.get("event_calendar") or {}
+        base = (event.get("id"), item.get("paid_at"))
         occurrence = occurrences[base]
         occurrences[base] += 1
         state = db.payment_change_state(item, occurrence)

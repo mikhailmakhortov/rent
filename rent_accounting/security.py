@@ -15,7 +15,7 @@ def _blob(data):
 
 
 def _protect(data):
-    input_blob, input_buffer = _blob(data)
+    input_blob, _input_buffer = _blob(data)
     output_blob = DataBlob()
     if not ctypes.windll.crypt32.CryptProtectData(
         ctypes.byref(input_blob), "Rent accounting", None, None, None, 0, ctypes.byref(output_blob)
@@ -28,7 +28,7 @@ def _protect(data):
 
 
 def _unprotect(data):
-    input_blob, input_buffer = _blob(data)
+    input_blob, _input_buffer = _blob(data)
     output_blob = DataBlob()
     if not ctypes.windll.crypt32.CryptUnprotectData(
         ctypes.byref(input_blob), None, None, None, None, 0, ctypes.byref(output_blob)

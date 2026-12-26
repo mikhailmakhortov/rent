@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 import os
 from pathlib import Path
 import tkinter as tk
@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 from .db import money
 from .services.backup import create_backup, list_backups
 from .services.delivery import save_sending_settings, send_report
+from .services.custom_rules import FIELDS
 
 
 class FeatureModal(tk.Toplevel):
@@ -446,16 +447,23 @@ class RulesDialog(FeatureModal):
         )
         for row, column, label, variable in entries:
             ttk.Label(form, text=label).grid(row=row * 2, column=column, sticky="w", padx=4)
-            ttk.Entry(form, textvariable=variable).grid(row=row * 2 + 1, column=column, sticky="ew", padx=4)
+            if label == "Поле":
+                self.custom_field_box = ttk.Combobox(
+                    form, textvariable=variable, state="readonly",
+                    values=sorted(set(FIELDS["booking"] + FIELDS["payment"])),
+                )
+                self.custom_field_box.grid(row=row * 2 + 1, column=column, sticky="ew", padx=4)
+            else:
+                ttk.Entry(form, textvariable=variable).grid(row=row * 2 + 1, column=column, sticky="ew", padx=4)
         ttk.Label(form, text="Условие").grid(row=0, column=2, sticky="w", padx=4)
         ttk.Combobox(form, textvariable=self.custom_operator, state="readonly",
                      values=(">", ">=", "<", "<=", "=", "empty", "not_empty")).grid(
             row=1, column=2, sticky="ew", padx=4
         )
         ttk.Label(form, text="Тип записей").grid(row=2, column=0, sticky="w", padx=4)
-        ttk.Combobox(form, textvariable=self.custom_scope, state="readonly", values=("booking", "payment")).grid(
-            row=3, column=0, sticky="ew", padx=4
-        )
+        scope_box = ttk.Combobox(form, textvariable=self.custom_scope, state="readonly", values=("booking", "payment"))
+        scope_box.grid(row=3, column=0, sticky="ew", padx=4)
+        scope_box.bind("<<ComboboxSelected>>", lambda event: self.update_custom_fields())
         ttk.Label(form, text="Объект").grid(row=2, column=2, sticky="w", padx=4)
         self.custom_property_box = ttk.Combobox(form, textvariable=self.custom_property, state="readonly")
         self.custom_property_box.grid(row=3, column=2, sticky="ew", padx=4)
@@ -482,6 +490,12 @@ class RulesDialog(FeatureModal):
                 row["id"], row["name"], row["scope_type"], row["field"], row["operator"],
                 row["threshold"], "Да" if row["enabled"] else "Нет",
             ))
+
+    def update_custom_fields(self):
+        fields = FIELDS[self.custom_scope.get()]
+        self.custom_field_box["values"] = fields
+        if self.custom_field.get() not in fields:
+            self.custom_field.set(fields[0])
 
     def new_custom_rule(self):
         self.custom_id = None
@@ -513,6 +527,14 @@ class RulesDialog(FeatureModal):
         try:
             if not self.custom_name.get().strip() or not self.custom_message.get().strip():
                 raise ValueError("Укажите название и текст предупреждения")
+            if self.custom_scope.get() not in FIELDS:
+                raise ValueError("Выберите тип записей")
+            if self.custom_field.get().strip() not in FIELDS[self.custom_scope.get()]:
+                raise ValueError("Выберите поле из списка доступных для этого типа записей")
+            if self.custom_operator.get() not in (">", ">=", "<", "<=", "=", "empty", "not_empty"):
+                raise ValueError("Выберите условие из списка")
+            if self.custom_operator.get() not in ("empty", "not_empty"):
+                float(self.custom_threshold.get().replace(",", "."))
             property_id = None
             if self.custom_property.get() != "Все объекты":
                 property_id = self.db.find_property(self.custom_property.get())["id"]
