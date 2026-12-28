@@ -2488,12 +2488,13 @@ class OwnerDialog(Modal):
         self.phone = self.field(1, "Телефон", self.owner.get("phone", ""))
         self.email = self.field(2, "Электронная почта", self.owner.get("email", ""))
         self.telegram = self.field(3, "Telegram (@username)", self.owner.get("telegram", ""))
-        self.notes = self.field(4, "Примечание", self.owner.get("notes", ""))
+        self.telegram_chat_id = self.field(4, "Telegram chat_id", self.owner.get("telegram_chat_id", ""))
+        self.notes = self.field(5, "Примечание", self.owner.get("notes", ""))
         ttk.Label(self.body, text="Контакты хранятся только в локальной базе").grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=8
+            row=6, column=0, columnspan=2, sticky="w", pady=8
         )
         ttk.Button(self.body, text="Сохранить", style="Accent.TButton", command=self.save).grid(
-            row=6, column=1, sticky="e", pady=6
+            row=7, column=1, sticky="e", pady=6
         )
 
     def save(self):
@@ -2501,6 +2502,7 @@ class OwnerDialog(Modal):
             self.db.save_owner(
                 self.full_name.get(), self.phone.get(), self.email.get(), self.telegram.get(),
                 self.notes.get(), self.owner.get("id"),
+                telegram_chat_id=self.telegram_chat_id.get(),
             )
             self.parent.reload_properties()
             self.parent.refresh_all()
