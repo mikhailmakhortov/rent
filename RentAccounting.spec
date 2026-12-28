@@ -1,8 +1,10 @@
+from PyInstaller.utils.hooks import collect_data_files
+
 a = Analysis(
     ["rent_accounting.pyw"],
     pathex=[],
     binaries=[],
-    datas=[("update_config.json", ".")],
+    datas=[("update_config.json", ".")] + collect_data_files("sv_ttk"),
     hiddenimports=["openpyxl", "requests", "sqlite3", "tkinter"],
     hookspath=[],
     hooksconfig={},

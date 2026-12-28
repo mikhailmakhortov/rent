@@ -6,6 +6,7 @@ import sys
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import sv_ttk
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
@@ -124,7 +125,7 @@ class App(tk.Tk):
 
     def _configure_styles(self):
         style = ttk.Style(self)
-        style.theme_use("clam")
+        sv_ttk.set_theme("light")
         background = "#F4F7FB"
         foreground = "#172B4D"
         accent = "#2563EB"
@@ -139,9 +140,8 @@ class App(tk.Tk):
         style.configure("CalendarTitle.TLabel", background="#FFFFFF", foreground=foreground,
                         font=("Segoe UI Semibold", 12))
         style.configure("CalendarWeekday.TLabel", background="#FFFFFF", foreground="#64748B")
-        style.configure("TButton", padding=(12, 8), background="#E8EEF6", foreground=foreground,
-                        borderwidth=0, font=("Segoe UI", 10))
-        style.map("TButton", background=[("active", "#D8E4F2"), ("pressed", "#C7D8EC")])
+        style.configure("TButton", padding=(12, 8), foreground=foreground,
+                        font=("Segoe UI", 10))
         style.configure("Accent.TButton", background=accent, foreground="#FFFFFF",
                         font=("Segoe UI Semibold", 10))
         style.map("Accent.TButton", background=[("active", "#1D4ED8"), ("pressed", "#1E40AF")])
