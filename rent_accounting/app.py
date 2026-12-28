@@ -164,7 +164,8 @@ class App(tk.Tk):
                         foreground=foreground, rowheight=32, borderwidth=0,
                         font=("Segoe UI", 10))
         style.configure("Treeview.Heading", background="#E8EEF6", foreground="#334155",
-                        padding=(8, 9), font=("Segoe UI Semibold", 9), relief="flat")
+                        padding=(10, 10), font=("Segoe UI Semibold", 9), relief="flat",
+                        bordercolor="#CBD5E1")
         style.map("Treeview", background=[("selected", "#DBEAFE")],
                   foreground=[("selected", "#1E3A8A")])
 
@@ -221,7 +222,6 @@ class App(tk.Tk):
         self._owner_tab()
         self._owners_tab()
         self._bank_tab()
-        self._control_tab()
         self._report_history_tab()
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(16, 7),
                   foreground="#475569").pack(fill="x", side="bottom")
@@ -236,10 +236,15 @@ class App(tk.Tk):
         container.pack(fill="both", expand=True)
         tree = ModernTreeview(container, columns=[x[0] for x in columns], show="headings")
         tree.tag_configure("even", background="#F8FAFC")
-        for index, ((key, title), width) in enumerate(zip(columns, widths)):
-            display_title = title if index == 0 else f"│  {title}"
-            tree.heading(key, text=display_title, anchor="w", command=lambda column=key: tree.sort_by(column))
-            tree.column(key, width=width, anchor="w", stretch=True)
+        numeric_columns = {
+            "count", "nights", "gross", "commission", "net", "expenses", "profit", "amount",
+            "paid", "income", "owner_total", "advance_expected", "advance_received",
+            "advance_difference", "debt", "overpayment", "deposit", "version",
+        }
+        for (key, title), width in zip(columns, widths):
+            anchor = "e" if key in numeric_columns else "w"
+            tree.heading(key, text=title, anchor=anchor, command=lambda column=key: tree.sort_by(column))
+            tree.column(key, width=width, anchor=anchor, stretch=True)
         yscroll = ttk.Scrollbar(container, orient="vertical", command=tree.yview)
         xscroll = ttk.Scrollbar(container, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
@@ -258,7 +263,7 @@ class App(tk.Tk):
         self.task_vars = {}
         for key, label, target in (
             ("unreviewed", "Платежи к проверке", 2), ("reviews", "Сверка", 3),
-            ("anomalies", "Контроль", 8), ("bank_unmatched", "Банк", 7),
+            ("anomalies", "Контроль", 3), ("bank_unmatched", "Банк", 7),
         ):
             self.task_vars[key] = tk.StringVar(value=label)
             ttk.Button(tasks, textvariable=self.task_vars[key],
@@ -340,9 +345,13 @@ class App(tk.Tk):
         self.payments_tree.bind("<<TreeviewSelect>>", lambda event: self.mark_selected_read(self.payments_tree, "payment"))
 
     def _reviews_tab(self):
-        frame = self._tab("Сверка (0)")
+        page = self._tab("Контроль")
+        self.control_center_notebook = ttk.Notebook(page)
+        self.control_center_notebook.pack(fill="both", expand=True)
+        frame = ttk.Frame(self.control_center_notebook, padding=6)
+        self.control_center_notebook.add(frame, text="Требует сверки")
         self.reviews_frame = frame
-        self.review_tab_index = 3
+        self.review_tab_index = 0
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=4)
         ttk.Button(buttons, text="Принять данные сайта", command=lambda: self.resolve_review(True)).pack(side="left")
@@ -380,6 +389,7 @@ class App(tk.Tk):
         reason_box.bind("<<ComboboxSelected>>", lambda event: self.review_reason_changed())
         ttk.Button(editor, text="Сохранить в локальную базу", style="Accent.TButton",
                    command=self.save_review_edit).grid(row=2, column=4, padx=(16, 0))
+        self._control_tab(parent=self.control_center_notebook)
 
     def _expenses_tab(self):
         frame = self._tab("Расходы")
@@ -438,8 +448,12 @@ class App(tk.Tk):
             [50, 90, 100, 170, 300, 90, 110, 300],
         )
 
-    def _control_tab(self):
-        frame = self._tab("Контроль")
+    def _control_tab(self, parent=None):
+        if parent:
+            frame = ttk.Frame(parent, padding=6)
+            parent.add(frame, text="Проверки")
+        else:
+            frame = self._tab("Контроль")
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=4)
         ttk.Button(buttons, text="Обновить", command=self.refresh_all).pack(side="left")
@@ -1087,7 +1101,7 @@ class App(tk.Tk):
                 f"{fmt_money(item['gross_amount'])} / {fmt_money(item['platform_commission'])}",
                 "; ".join(changes),
             ))
-        self.notebook.tab(self.review_tab_index, text=f"Сверка ({len(rows)})")
+        self.control_center_notebook.tab(self.review_tab_index, text=f"Требует сверки ({len(rows)})")
 
     def _selected_review_booking(self):
         selected = self.reviews_tree.selection()
@@ -1683,11 +1697,6 @@ class App(tk.Tk):
 class ModernTreeview(ttk.Treeview):
     def insert(self, parent, index, **kwargs):
         kwargs.setdefault("tags", ("even",) if len(self.get_children(parent)) % 2 else ())
-        if "values" in kwargs:
-            kwargs["values"] = [
-                value if column == 0 else f"│  {value}"
-                for column, value in enumerate(kwargs["values"])
-            ]
         return super().insert(parent, index, **kwargs)
 
     @staticmethod
