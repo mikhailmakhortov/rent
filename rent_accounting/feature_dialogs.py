@@ -617,3 +617,56 @@ class MassPaymentDialog(FeatureModal):
             self.destroy()
         except Exception as exc:
             messagebox.showerror("Массовое редактирование", str(exc), parent=self)
+
+
+class SiteChangePopup(tk.Toplevel):
+    def __init__(self, parent, changes, start, end):
+        super().__init__(parent)
+        self.parent = parent
+        self.start = start
+        self.end = end
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.configure(bg="#CBD5E1")
+        card = tk.Frame(self, bg="#FFFFFF", bd=0)
+        card.pack(fill="both", expand=True, padx=1, pady=1)
+        accent = tk.Frame(card, bg="#2563EB", height=5)
+        accent.pack(fill="x")
+        header = tk.Frame(card, bg="#FFFFFF")
+        header.pack(fill="x", padx=18, pady=(14, 4))
+        tk.Label(header, text="Новые данные на сайте", bg="#FFFFFF", fg="#0F172A",
+                 font=("Segoe UI Semibold", 14)).pack(side="left")
+        tk.Button(header, text="×", bg="#FFFFFF", fg="#64748B", relief="flat", bd=0,
+                  font=("Segoe UI", 16), command=self.later).pack(side="right")
+        text = (
+            f"Брони: {changes['bookings_new']} новых, {changes['bookings_changed']} изменённых\n"
+            f"Платежи: {changes['payments_new']} новых, {changes['payments_changed']} изменённых"
+        )
+        tk.Label(card, text=text, bg="#FFFFFF", fg="#475569", justify="left",
+                 font=("Segoe UI", 11)).pack(anchor="w", padx=18, pady=10)
+        tk.Label(card, text="Загрузить изменения в локальную базу?", bg="#FFFFFF", fg="#172B4D",
+                 font=("Segoe UI", 10)).pack(anchor="w", padx=18, pady=(0, 12))
+        buttons = tk.Frame(card, bg="#FFFFFF")
+        buttons.pack(fill="x", padx=18, pady=(0, 18))
+        tk.Button(buttons, text="Позже", bg="#F1F5F9", fg="#334155", relief="flat", bd=0,
+                  padx=20, pady=9, font=("Segoe UI", 10), command=self.later).pack(side="right")
+        tk.Button(buttons, text="Загрузить", bg="#2563EB", fg="#FFFFFF", relief="flat", bd=0,
+                  padx=22, pady=9, font=("Segoe UI Semibold", 10), command=self.load).pack(side="right", padx=8)
+        self.update_idletasks()
+        width, height = 430, 270
+        x = self.winfo_screenwidth() - width - 24
+        y = self.winfo_screenheight() - height - 70
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def close(self):
+        if self.parent.site_change_popup is self:
+            self.parent.site_change_popup = None
+        self.destroy()
+
+    def later(self):
+        self.close()
+        self.parent.postpone_site_changes()
+
+    def load(self):
+        self.close()
+        self.parent.accept_site_changes(self.start, self.end)

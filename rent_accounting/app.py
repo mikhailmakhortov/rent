@@ -14,7 +14,7 @@ from .db import Database, money, period_bounds
 from .importers import apply_known_report_rules, import_owner_expenses
 from .feature_dialogs import (
     BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, MassPaymentDialog, ReportPreviewDialog,
-    RulesDialog, SendingSettingsDialog, SharedExpenseDialog,
+    RulesDialog, SendingSettingsDialog, SharedExpenseDialog, SiteChangePopup,
 )
 from .reports import default_owner_path, default_summary_path, export_owner_report, export_summary
 from .security import load_credentials, save_credentials
@@ -101,6 +101,7 @@ class App(tk.Tk):
         self.last_sync_error = ""
         self.watch_running = False
         self.watch_snooze_until = None
+        self.site_change_popup = None
         self.navigation_history = []
         self.tooltip = None
         self.tooltip_row = None
@@ -1213,19 +1214,18 @@ class App(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def offer_site_changes(self, changes, start, end):
-        text = (
-            f"На сайте обнаружены записи:\n"
-            f"Новые брони: {changes['bookings_new']}; изменённые: {changes['bookings_changed']}\n"
-            f"Новые платежи: {changes['payments_new']}; изменённые: {changes['payments_changed']}\n\n"
-            "Загрузить изменения в локальную базу?"
-        )
-        if messagebox.askyesno("Новые данные на сайте", text):
-            self.from_var.set(start.isoformat())
-            self.to_var.set(end.isoformat())
-            self.start_sync(manual=False)
-        else:
-            self.watch_snooze_until = datetime.now().astimezone() + timedelta(minutes=15)
-            self.status_var.set("Загрузка новых записей отложена")
+        if self.site_change_popup and self.site_change_popup.winfo_exists():
+            self.site_change_popup.close()
+        self.site_change_popup = SiteChangePopup(self, changes, start, end)
+
+    def accept_site_changes(self, start, end):
+        self.from_var.set(start.isoformat())
+        self.to_var.set(end.isoformat())
+        self.start_sync(manual=False)
+
+    def postpone_site_changes(self):
+        self.watch_snooze_until = datetime.now().astimezone() + timedelta(minutes=15)
+        self.status_var.set("Загрузка новых записей отложена")
 
     def sync_if_stale(self):
         last = self.db.get_meta("last_sync")

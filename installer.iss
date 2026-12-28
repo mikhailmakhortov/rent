@@ -1,5 +1,5 @@
 #define MyAppName "Учёт аренды"
-#define MyAppVersion "1.5.1"
+#define MyAppVersion "1.6.0"
 #define MyAppExeName "RentAccounting.exe"
 
 [Setup]
@@ -11,7 +11,7 @@ DefaultDirName={localappdata}\Programs\RentAccounting
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 OutputDir=installer
-OutputBaseFilename=RentAccounting-Setup-1.5.1
+OutputBaseFilename=RentAccounting-Setup-1.6.0
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
