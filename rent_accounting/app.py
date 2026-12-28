@@ -2377,15 +2377,39 @@ class PaymentDialog(Modal):
         try:
             payment_amount = self._number(self.amount)
             net_amount = self._number(self.net_amount)
-            datetime.fromisoformat(self.paid_at.get().strip())
+            paid_at = datetime.fromisoformat(self.paid_at.get().strip())
+            current_paid_at = datetime.fromisoformat(self.item["paid_at"]).replace(tzinfo=None)
+            payment_changed = any((
+                paid_at != current_paid_at,
+                money(payment_amount) != money(self.item["amount"]),
+                self.invoice.get() != self.item["invoice_name"],
+                self.guest.get() != self.item["guest_name"],
+                self.phone.get() != self.item["guest_phone"],
+                self.comment.get() != self.item["comment"],
+                money(net_amount) != money(self.item["net_amount"]),
+            ))
+            if payment_changed:
+                self.db.update_payment(
+                    self.item["fingerprint"], self.paid_at.get(), payment_amount, self.invoice.get(),
+                    self.guest.get(), self.phone.get(), self.comment.get(), self.reviewed.get(), net_amount,
+                )
+            elif bool(self.reviewed.get()) != bool(self.item["reviewed"]):
+                self.db.set_payment_reviewed(self.item["fingerprint"], self.reviewed.get())
             if self.booking:
                 lodging_total = self._number(self.total)
                 commission = self._number(self.commission)
                 reason = self.correction_reason.get()
                 actual_nights = int(self._number(self.actual_nights)) if reason else None
-                self.db.update_booking_financials(
-                    self.booking["id"], lodging_total, commission, reason, actual_nights
-                )
+                booking_changed = any((
+                    money(lodging_total) != money(self.booking["gross_amount"] - self.booking["additional_amount"]),
+                    money(commission) != money(self.booking["platform_commission"]),
+                    reason != (self.booking["correction_reason"] or ""),
+                    actual_nights != self.booking["actual_nights"],
+                ))
+                if booking_changed:
+                    self.db.update_booking_financials(
+                        self.booking["id"], lodging_total, commission, reason, actual_nights
+                    )
                 expected_advance = self._number(self.expected_advance)
                 expected_date = self.expected_advance_date.get()
                 current_advance_date = self.booking["expected_advance_date"] or self.booking["checkin"]
@@ -2397,10 +2421,6 @@ class PaymentDialog(Modal):
                 deposit = self._number(self.deposit)
                 if deposit != self.booking["deposit_amount"]:
                     self.db.update_booking_deposit(self.booking["id"], deposit)
-            self.db.update_payment(
-                self.item["fingerprint"], self.paid_at.get(), payment_amount, self.invoice.get(),
-                self.guest.get(), self.phone.get(), self.comment.get(), self.reviewed.get(), net_amount,
-            )
             self.destroy()
         except Exception as exc:
             messagebox.showerror("Платёж", str(exc), parent=self)
