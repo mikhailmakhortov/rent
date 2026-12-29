@@ -1279,12 +1279,9 @@ class App(tk.Tk):
             self.status_var.set("Сначала укажите доступ к RealtyCalendar в настройках")
             self.open_settings()
             return
-        today = date.today()
         period_start, period_end = date.fromisoformat(start), date.fromisoformat(end)
-        payments_start = min(period_start, today)
-        payments_end = min(period_end, today)
-        if payments_start > payments_end:
-            payments_start = payments_end = today
+        payments_start = period_start
+        payments_end = period_end
         self.sync_running = True
         self.status_var.set("Синхронизация выбранного периода: только чтение данных с сайта…")
 
@@ -2107,7 +2104,7 @@ class DateRangePopup(tk.Toplevel):
             start, end = period_bounds(previous_end.strftime("%Y-%m"))
         elif key == "three_months":
             start = self.shift_month(this_month_start, -2)
-            end = today
+            end = this_month_end
         elif key == "this_year":
             start, end = date(today.year, 1, 1), date(today.year, 12, 31)
         else:
@@ -2115,7 +2112,7 @@ class DateRangePopup(tk.Toplevel):
         self.draft_start, self.draft_end = start, end
         self.visible_start = self.shift_month(start.replace(day=1), -1)
         self.selecting_second = False
-        self.render()
+        self.apply()
 
     def apply(self):
         self.start_variable.set(self.draft_start.isoformat())

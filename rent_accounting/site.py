@@ -167,9 +167,8 @@ def sync(db_path, credentials_path, start=None, end=None, payments_start=None, p
         default_start, default_end = default_period()
         start = start or default_start
         end = end or default_end
-    today = date.today()
     payments_start = payments_start or start
-    payments_end = payments_end or today
+    payments_end = payments_end or end
     started = datetime.now().astimezone().isoformat(timespec="seconds")
     run_id = db.start_sync(started)
     bookings_count = 0
