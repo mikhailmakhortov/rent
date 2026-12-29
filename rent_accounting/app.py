@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
-from .db import Database, money, period_bounds
+from .db import BOOKING_MONEY_FIELDS, Database, money, period_bounds
 from .ui import ModalWindow
 from .importers import apply_known_report_rules, import_owner_expenses
 from .feature_dialogs import (
@@ -291,10 +291,13 @@ class App(tk.Tk):
 
     def _bookings_tab(self):
         frame = self._tab("Брони")
-        ttk.Label(frame, text="Суммы распределяются по ночам выбранного периода. Аванс: ожидание / получено / разница.",
+        ttk.Label(frame, text="Суммы распределяются по ночам выбранного периода. Двойной клик — редактировать бронь локально.",
                   foreground="#475569").pack(anchor="w", pady=(0, 5))
-        ttk.Button(frame, text="Удалить / вернуть выбранные", command=self.toggle_bookings_deleted).pack(anchor="e", pady=4)
-        ttk.Button(frame, text="Прочитано", command=lambda: self.mark_selected_read(self.bookings_tree, "booking")).pack(anchor="e")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=4)
+        ttk.Button(buttons, text="Изменить", command=self.edit_booking).pack(side="left")
+        ttk.Button(buttons, text="Удалить / вернуть выбранные", command=self.toggle_bookings_deleted).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Прочитано", command=lambda: self.mark_selected_read(self.bookings_tree, "booking")).pack(side="left", padx=6)
         self.bookings_tree = self._tree(
             frame,
             [("id", "№"), ("checkin", "Заезд"), ("checkout", "Выезд"), ("property", "Объект"),
@@ -312,6 +315,7 @@ class App(tk.Tk):
         self.bookings_tree.tag_configure("advance_ok", background="#FFFFFF", foreground="#16A34A")
         self.bookings_tree.tag_configure("advance_attention", background="#FFFFFF", foreground="#B45309")
         self.bookings_tree.bind("<<TreeviewSelect>>", lambda event: self.mark_selected_read(self.bookings_tree, "booking"))
+        self.bookings_tree.bind("<Double-1>", lambda event: self.edit_booking())
 
     def _payments_tab(self):
         frame = self._tab("Платежи")
@@ -1401,6 +1405,17 @@ class App(tk.Tk):
             if row:
                 self.db.set_local_deleted(record_type, record_id, not row["local_deleted"])
         self.refresh_all()
+
+    def edit_booking(self):
+        selected = self.bookings_tree.selection()
+        if len(selected) != 1:
+            messagebox.showinfo("Бронь", "Выберите одну бронь")
+            return
+        booking = self.db.get_booking(int(selected[0]))
+        if not booking:
+            messagebox.showerror("Бронь", "Бронь не найдена в локальной базе")
+            return
+        BookingDialog(self, self.db, booking)
 
     def toggle_bookings_deleted(self):
         self._toggle_local_deleted(self.bookings_tree, "booking")
@@ -2575,6 +2590,271 @@ class PropertyDialog(Modal):
             self.destroy()
         except Exception as exc:
             messagebox.showerror("Объект", str(exc), parent=self)
+
+
+class BookingDialog(Modal):
+    def __init__(self, parent, db, booking):
+        super().__init__(parent, f"Бронь {booking['id']} — локальное редактирование")
+        self.parent = parent
+        self.db = db
+        self.initial = dict(booking)
+        self._updating = False
+        self.body.columnconfigure(0, weight=1)
+        self.body.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            self.body, text="Изменения сохраняются только локально и не отправляются на сайт.",
+            wraplength=680,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        basic = ttk.LabelFrame(self.body, text="Основное", padding=10)
+        basic.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=4)
+        finance = ttk.LabelFrame(self.body, text="Стоимость и комиссия", padding=10)
+        finance.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=4)
+        guest = ttk.LabelFrame(self.body, text="Гость, источник и отметки", padding=10)
+        guest.grid(row=2, column=0, sticky="nsew", padx=(0, 6), pady=4)
+        advances = ttk.LabelFrame(self.body, text="Аванс и залог", padding=10)
+        advances.grid(row=2, column=1, sticky="nsew", padx=(6, 0), pady=4)
+
+        self.properties = db.list_properties(active_only=True)
+        if self.initial["property_id"] not in {p["id"] for p in self.properties}:
+            current = db.get_property(self.initial["property_id"])
+            if current:
+                self.properties.append(current)
+        ttk.Label(basic, text="Объект").grid(row=0, column=0, sticky="w", pady=4)
+        self.property = tk.StringVar(value=self.initial["property_name"])
+        ttk.Combobox(
+            basic, textvariable=self.property, state="readonly",
+            values=[p["name"] for p in self.properties], width=28,
+        ).grid(row=0, column=1, sticky="ew", pady=4)
+        basic.columnconfigure(1, weight=1)
+
+        self.checkin = tk.StringVar(value=self.initial["checkin"])
+        self.checkout = tk.StringVar(value=self.initial["checkout"])
+        ttk.Label(basic, text="Заезд").grid(row=1, column=0, sticky="w", pady=4)
+        DateEntry(basic, self.checkin).grid(row=1, column=1, sticky="w", pady=4)
+        ttk.Label(basic, text="Выезд").grid(row=2, column=0, sticky="w", pady=4)
+        DateEntry(basic, self.checkout).grid(row=2, column=1, sticky="w", pady=4)
+        self.date_nights_var = tk.StringVar()
+        ttk.Label(basic, textvariable=self.date_nights_var).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=4
+        )
+        ttk.Label(basic, text="Статус").grid(row=4, column=0, sticky="w", pady=4)
+        self.status = tk.StringVar(value=self.initial["status"] or "booked")
+        self.status_box = ttk.Combobox(
+            basic, textvariable=self.status,
+            values=("booked", "active", "completed", "finished", "canceled"), width=25,
+        )
+        self.status_box.grid(row=4, column=1, sticky="ew", pady=4)
+        self.responsible = self._field(
+            basic, 5, "Ответственный", self.initial["responsible"]
+        )
+
+        self.additional = self.initial["additional_amount"]
+        self.additional_var = tk.StringVar(value=f"{self.additional:.2f}")
+        lodging = self.initial["gross_amount"] - self.additional
+        checkin_date = date.fromisoformat(self.initial["checkin"])
+        checkout_date = date.fromisoformat(self.initial["checkout"])
+        date_nights = max(0, (checkout_date - checkin_date).days)
+        initial_nights = (
+            self.initial["actual_nights"]
+            if self.initial["actual_nights"] is not None else date_nights
+        )
+        price = lodging / initial_nights if initial_nights else lodging
+        self.actual_nights = self._field(
+            finance, 0, "Фактические сутки", initial_nights
+        )
+        self.price = self._field(finance, 1, "Цена за сутки", f"{price:.2f}")
+        self.lodging = self._field(finance, 2, "Стоимость проживания", f"{lodging:.2f}")
+        self.additional_amount = self._field(
+            finance, 3, "Допуслуги (внутри суммы)", f"{self.additional:.2f}"
+        )
+        self.gross = self._field(
+            finance, 4, "Сумма брони с допуслугами", f"{self.initial['gross_amount']:.2f}"
+        )
+        self.commission = self._field(
+            finance, 5, "Комиссия площадки", f"{self.initial['platform_commission']:.2f}"
+        )
+        self.net = self._field(
+            finance, 6, "Доход без комиссии", f"{self.initial['net_amount']:.2f}"
+        )
+        ttk.Label(finance, text="Причина корректировки").grid(row=7, column=0, sticky="w", pady=4)
+        self.correction_reason = tk.StringVar(value=self.initial["correction_reason"] or "")
+        ttk.Combobox(
+            finance, textvariable=self.correction_reason,
+            values=("", "незаезд", "ранний выезд", "частичный возврат", "другое"), width=25,
+        ).grid(row=7, column=1, sticky="ew", pady=4)
+
+        self.guest_name = self._field(guest, 0, "Гость", self.initial["guest_name"])
+        self.guest_phone = self._field(guest, 1, "Телефон гостя", self.initial["guest_phone"])
+        self.source = self._field(guest, 2, "Источник", self.initial["source"])
+        self.manager = self._field(guest, 3, "Менеджер", self.initial["manager"])
+        self.notes = self._field(guest, 4, "Примечание", self.initial["notes"])
+
+        self.expected_advance = self._field(
+            advances, 0, "Ожидаемый аванс", f"{self.initial['expected_advance_amount']:.2f}"
+        )
+        self.initial_advance_date = (
+            self.initial["expected_advance_date"] or self.initial["checkin"]
+        )
+        self.expected_advance_date = tk.StringVar(value=self.initial_advance_date)
+        ttk.Label(advances, text="Ожидаемая дата аванса").grid(row=1, column=0, sticky="w", pady=4)
+        DateEntry(advances, self.expected_advance_date).grid(row=1, column=1, sticky="w", pady=4)
+        self.deposit = self._field(
+            advances, 2, "Залог (не доход)", f"{self.initial['deposit_amount']:.2f}"
+        )
+
+        self._update_date_nights()
+        self.price.trace_add("write", lambda *args: self._recalculate("price"))
+        self.lodging.trace_add("write", lambda *args: self._recalculate("lodging"))
+        self.actual_nights.trace_add("write", lambda *args: self._recalculate("nights"))
+        self.additional_amount.trace_add("write", lambda *args: self._recalculate("additional"))
+        self.gross.trace_add("write", lambda *args: self._recalculate("gross"))
+        self.commission.trace_add("write", lambda *args: self._recalculate("commission"))
+        self.net.trace_add("write", lambda *args: self._recalculate("net"))
+        self.checkin.trace_add("write", lambda *args: self._update_date_nights())
+        self.checkout.trace_add("write", lambda *args: self._update_date_nights())
+
+        buttons = ttk.Frame(self.body)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(
+            buttons, text="Сбросить правки к сайту", command=self.reset_to_site
+        ).pack(side="left")
+        ttk.Button(
+            buttons, text="Отмена", command=self.destroy
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            buttons, text="Сохранить", style="Accent.TButton", command=self.save
+        ).pack(side="right")
+
+    def _field(self, frame, row, label, value):
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+        variable = tk.StringVar(value=str(value or ""))
+        ttk.Entry(frame, textvariable=variable, width=26).grid(
+            row=row, column=1, sticky="ew", pady=4
+        )
+        frame.columnconfigure(1, weight=1)
+        return variable
+
+    @staticmethod
+    def _number(variable):
+        text = variable.get().strip().replace(" ", "").replace(",", ".")
+        return float(text) if text else 0.0
+
+    def _update_date_nights(self):
+        try:
+            days = (
+                date.fromisoformat(self.checkout.get()) - date.fromisoformat(self.checkin.get())
+            ).days
+            self.date_nights_var.set(f"Между датами суток: {days}" if days >= 0 else "Проверьте даты заезда и выезда")
+        except ValueError:
+            self.date_nights_var.set("Введите даты в формате ГГГГ-ММ-ДД")
+
+    def _recalculate(self, source):
+        if self._updating:
+            return
+        try:
+            self._updating = True
+            nights = self._number(self.actual_nights)
+            price = self._number(self.price)
+            lodging = self._number(self.lodging)
+            additional = self._number(self.additional_amount)
+            gross = self._number(self.gross)
+            commission = self._number(self.commission)
+            net = self._number(self.net)
+            if source in ("price", "nights"):
+                lodging = price * nights
+            elif source == "lodging":
+                price = lodging / nights if nights else 0
+            elif source == "additional":
+                pass
+            elif source == "gross":
+                lodging = gross - additional
+                price = lodging / nights if nights else 0
+            gross = lodging + additional
+            if source == "net":
+                commission = gross - net
+            else:
+                net = gross - commission
+            self.lodging.set(f"{lodging:.2f}")
+            self.price.set(f"{price:.2f}")
+            self.gross.set(f"{gross:.2f}")
+            self.commission.set(f"{commission:.2f}")
+            self.net.set(f"{net:.2f}")
+        except ValueError:
+            pass
+        finally:
+            self._updating = False
+
+    def save(self):
+        try:
+            checkin = date.fromisoformat(self.checkin.get().strip())
+            checkout = date.fromisoformat(self.checkout.get().strip())
+            date_nights = (checkout - checkin).days
+            if date_nights < 0:
+                raise ValueError("Дата выезда не может быть раньше даты заезда")
+            actual_nights = int(self._number(self.actual_nights))
+            if actual_nights < 0:
+                raise ValueError("Фактические сутки не могут быть отрицательными")
+            lodging = money(self._number(self.lodging))
+            additional = money(self._number(self.additional_amount))
+            commission = money(self._number(self.commission))
+            gross = money(lodging + additional)
+            net = money(gross - commission)
+            property_name = self.property.get()
+            prop = next(p for p in self.properties if p["name"] == property_name)
+            initial_actual = (
+                self.initial["actual_nights"]
+                if self.initial["actual_nights"] is not None else (date.fromisoformat(self.initial["checkout"]) - date.fromisoformat(self.initial["checkin"])).days
+            )
+            values = {
+                "property_id": prop["id"], "status": self.status.get(),
+                "checkin": checkin.isoformat(), "checkout": checkout.isoformat(),
+                "nights": date_nights,
+                "actual_nights": self.initial["actual_nights"] if actual_nights == initial_actual else actual_nights,
+                "gross_amount": gross, "additional_amount": additional,
+                "platform_commission": commission, "net_amount": net,
+                "source": self.source.get(), "guest_name": self.guest_name.get(),
+                "guest_phone": self.guest_phone.get(), "manager": self.manager.get(),
+                "notes": self.notes.get(), "responsible": self.responsible.get(),
+                "correction_reason": self.correction_reason.get(),
+                "expected_advance_amount": money(self._number(self.expected_advance)),
+                "expected_advance_date": self.expected_advance_date.get().strip() or None,
+                "deposit_amount": money(self._number(self.deposit)),
+            }
+            original = dict(self.initial)
+            original["expected_advance_date"] = self.initial_advance_date
+            original["correction_reason"] = original.get("correction_reason") or ""
+            changes = {}
+            for field, value in values.items():
+                old = original.get(field)
+                if field in BOOKING_MONEY_FIELDS and old is not None and money(old) == money(value):
+                    continue
+                if field in BOOKING_MONEY_FIELDS and old is None and money(value) == 0:
+                    continue
+                if field == "actual_nights" and value == original.get(field):
+                    continue
+                if field not in BOOKING_MONEY_FIELDS and field != "actual_nights" and value == old:
+                    continue
+                changes[field] = value
+            self.db.update_booking_local(self.initial["id"], changes)
+            self.parent.refresh_all()
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Бронь", str(exc), parent=self)
+
+    def reset_to_site(self):
+        if not messagebox.askyesno(
+            "Сброс правок", "Вернуть значения с сайта? Ручные правки брони будут сброшены.",
+            parent=self,
+        ):
+            return
+        try:
+            self.db.reset_booking_to_site(self.initial["id"])
+            self.parent.refresh_all()
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Бронь", str(exc), parent=self)
 
 
 class AdjustmentDialog(Modal):

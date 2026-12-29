@@ -7,6 +7,19 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ACTIVE_BOOKING_STATUSES = ("booked", "active", "completed", "finished")
+BOOKING_OVERRIDE_FIELDS = (
+    "property_id", "property_name", "status", "checkin", "checkout", "nights",
+    "source", "guest_name", "guest_phone", "manager", "notes",
+)
+BOOKING_EDIT_FIELDS = BOOKING_OVERRIDE_FIELDS + (
+    "gross_amount", "additional_amount", "platform_commission", "net_amount",
+    "correction_reason", "actual_nights", "expected_advance_amount",
+    "expected_advance_date", "deposit_amount",
+)
+BOOKING_MONEY_FIELDS = (
+    "gross_amount", "additional_amount", "platform_commission", "net_amount",
+    "expected_advance_amount", "deposit_amount",
+)
 
 
 def money(value):
@@ -376,6 +389,7 @@ class Database:
                 ("deposit_amount", "REAL NOT NULL DEFAULT 0"),
                 ("needs_review", "INTEGER NOT NULL DEFAULT 0"),
                 ("change_details", "TEXT DEFAULT ''"),
+                ("local_overrides", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in booking_columns:
                     conn.execute(f"ALTER TABLE bookings ADD COLUMN {name} {definition}")
@@ -702,6 +716,15 @@ class Database:
                     change_details, int(unread), synced_at, raw,
                 ),
             )
+            if existing and existing["local_overrides"]:
+                overrides = json.loads(existing["local_overrides"] or "{}")
+                fields = [field for field in BOOKING_OVERRIDE_FIELDS if field in overrides]
+                if fields:
+                    assignments = ", ".join(f"{field} = ?" for field in fields)
+                    conn.execute(
+                        f"UPDATE bookings SET {assignments} WHERE id = ?",
+                        [overrides[field] for field in fields] + [booking_id],
+                    )
             if changes and (not existing or existing["change_details"] != change_details):
                 conn.execute(
                     "INSERT INTO booking_history(booking_id, changed_at, event_type, details) VALUES (?, ?, 'site_change', ?)",
@@ -745,6 +768,154 @@ class Database:
                 (booking_id, now, details),
             )
         self.recalculate_payment_net_amounts(booking_id)
+
+    def _site_booking_values(self, row):
+        raw = json.loads(row["raw_json"] or "{}")
+        item = raw.get("list") or {}
+        detail = raw.get("detail") or {}
+        checkin = item.get("arrival_date") or detail.get("begin_date") or row["checkin"]
+        checkout = item.get("departure_date") or detail.get("end_date") or row["checkout"]
+        property_id = row["property_id"]
+        external_id = detail.get("apartment_id")
+        if external_id is not None:
+            with self.connect() as conn:
+                prop = conn.execute(
+                    "SELECT id FROM properties WHERE external_id = ?", (external_id,)
+                ).fetchone()
+                if prop:
+                    property_id = prop["id"]
+        guest = detail.get("client") or item.get("guest") or {}
+        contacts = item.get("contacts") or {}
+        phones = contacts.get("phones") or []
+        source = item.get("source") or {}
+        if isinstance(source, dict):
+            source = source.get("title") or detail.get("platform_name") or ""
+        gross = row["site_gross_amount"] if row["site_gross_amount"] is not None else row["gross_amount"]
+        additional = (
+            row["site_additional_amount"]
+            if row["site_additional_amount"] is not None else row["additional_amount"]
+        )
+        commission = (
+            row["site_platform_commission"]
+            if row["site_platform_commission"] is not None else row["platform_commission"]
+        )
+        net = row["site_net_amount"] if row["site_net_amount"] is not None else money(gross - commission)
+        return {
+            "property_id": property_id,
+            "property_name": item.get("apartment_title") or row["property_name"],
+            "status": item.get("status") or detail.get("status") or row["status"],
+            "checkin": checkin, "checkout": checkout,
+            "nights": int(item.get("nights") or row["nights"]),
+            "gross_amount": money(gross), "additional_amount": money(additional),
+            "platform_commission": money(commission), "net_amount": money(net),
+            "source": source or "",
+            "guest_name": guest.get("fio") or guest.get("name") or "",
+            "guest_phone": guest.get("phone") or (phones[0] if phones else ""),
+            "manager": item.get("manager_name") or "",
+            "notes": detail.get("notes") or item.get("comment") or "",
+        }
+
+    def update_booking_local(self, booking_id, changes):
+        row = self.get_booking(booking_id)
+        if not row:
+            raise ValueError("Бронь не найдена")
+        unknown = set(changes) - set(BOOKING_EDIT_FIELDS)
+        if unknown:
+            raise ValueError(f"Нельзя изменять поля: {', '.join(sorted(unknown))}")
+        clean = {}
+        for field, value in changes.items():
+            if field in BOOKING_MONEY_FIELDS:
+                clean[field] = money(value)
+            elif field in ("property_id", "nights"):
+                clean[field] = int(value)
+            elif field == "actual_nights":
+                clean[field] = None if value in (None, "") else int(value)
+            elif field == "expected_advance_date":
+                clean[field] = str(value).strip() or None
+            else:
+                clean[field] = str(value or "").strip()
+        if "property_id" in clean:
+            prop = self.get_property(clean["property_id"])
+            if not prop:
+                raise ValueError("Объект не найден")
+            clean["property_name"] = prop["name"]
+        checkin = date.fromisoformat(clean.get("checkin", row["checkin"]))
+        checkout = date.fromisoformat(clean.get("checkout", row["checkout"]))
+        if checkout < checkin:
+            raise ValueError("Дата выезда не может быть раньше даты заезда")
+        for field in BOOKING_MONEY_FIELDS:
+            if field in clean and clean[field] < 0:
+                raise ValueError("Суммы в брони не могут быть отрицательными")
+        if "nights" in clean and not 0 <= clean["nights"] <= 3650:
+            raise ValueError("Некорректное количество суток")
+        if clean.get("actual_nights") is not None and not 0 <= clean["actual_nights"] <= 3650:
+            raise ValueError("Некорректное фактическое количество суток")
+        if clean.get("expected_advance_date"):
+            date.fromisoformat(clean["expected_advance_date"])
+
+        site = self._site_booking_values(row)
+        overrides = json.loads(row["local_overrides"] or "{}")
+        for field, value in clean.items():
+            if field in BOOKING_OVERRIDE_FIELDS:
+                same = value == site.get(field)
+                if field in ("nights", "property_id"):
+                    same = int(value) == int(site.get(field) or 0)
+                if same:
+                    overrides.pop(field, None)
+                else:
+                    overrides[field] = value
+
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        write_values = dict(clean)
+        write_values["local_overrides"] = canonical_json(overrides) if overrides else ""
+        write_values["needs_review"] = 0
+        with self.connect() as conn:
+            assignments = ", ".join(f"{field} = ?" for field in write_values)
+            conn.execute(
+                f"UPDATE bookings SET {assignments} WHERE id = ?",
+                list(write_values.values()) + [booking_id],
+            )
+            updated = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+            updated = dict(updated)
+            financial_changed = any(
+                money(updated[field]) != money(site[field])
+                for field in ("gross_amount", "additional_amount", "platform_commission", "net_amount")
+            )
+            edited = bool(overrides) or financial_changed or bool(updated["correction_reason"])
+            conn.execute(
+                "UPDATE bookings SET edited = ?, edited_at = ? WHERE id = ?",
+                (int(edited), now if edited else None, booking_id),
+            )
+            conn.execute(
+                "INSERT INTO booking_history(booking_id, changed_at, event_type, details) VALUES (?, ?, 'local_edit', ?)",
+                (booking_id, now, canonical_json({"changes": clean, "overrides": overrides})),
+            )
+        self.recalculate_payment_net_amounts(booking_id)
+        return self.get_booking(booking_id)
+
+    def reset_booking_to_site(self, booking_id):
+        row = self.get_booking(booking_id)
+        if not row:
+            raise ValueError("Бронь не найдена")
+        site = self._site_booking_values(row)
+        values = dict(site)
+        values.update({
+            "correction_reason": "", "actual_nights": None, "local_overrides": "",
+            "edited": 0, "needs_review": 0,
+        })
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            assignments = ", ".join(f"{field} = ?" for field in values)
+            conn.execute(
+                f"UPDATE bookings SET {assignments}, edited_at = NULL WHERE id = ?",
+                list(values.values()) + [booking_id],
+            )
+            conn.execute(
+                "INSERT INTO booking_history(booking_id, changed_at, event_type, details) VALUES (?, ?, 'reset_to_site', ?)",
+                (booking_id, now, canonical_json({"reset": True})),
+            )
+        self.recalculate_payment_net_amounts(booking_id)
+        return self.get_booking(booking_id)
 
     def update_booking_advance(self, booking_id, expected_amount, expected_date):
         expected_amount = money(expected_amount)
