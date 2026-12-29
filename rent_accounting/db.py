@@ -91,6 +91,7 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.init_schema()
         self.recalculate_all_payment_net_amounts()
+        self.migrate_unallocated_site_expenses()
 
     @contextmanager
     def connect(self):
@@ -1065,28 +1066,25 @@ class Database:
                  external_key, now, now),
             ).lastrowid
 
-    def upsert_site_expense(self, item, synced_at):
+    @staticmethod
+    def site_expense_external_keys(item):
+        base = f"realtycalendar:{item['id']}"
         apartments = item.get("apartments") or []
-        unallocated = len(apartments) != 1
-        if unallocated:
-            property_id = self.ensure_property("Нераспределённые расходы сайта", None)
-            status = "unallocated"
-        else:
-            apartment = apartments[0]
-            property_id = self.ensure_property(apartment.get("title_or_address"), apartment.get("id"))
-            status = "allocated"
+        if len(apartments) > 1:
+            return [f"{base}:{apartment['id']}" for apartment in apartments]
+        return [base]
+
+    def _upsert_site_expense_row(self, item, property_id, external_key, amount, comment,
+                                synced_at, preserve_property=False, match_local=False):
         category = (item.get("expense_category") or {}).get("title") or "Прочее"
         expense_date = item.get("paid_at")
-        amount = money(item.get("amount"))
-        comment = item.get("comment") or ""
-        external_key = f"realtycalendar:{item['id']}"
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         raw = canonical_json(item)
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT id, property_id FROM expenses WHERE external_key = ?", (external_key,)
             ).fetchone()
-            if row is None:
+            if row is None and match_local:
                 row = conn.execute(
                     """SELECT id, property_id FROM expenses
                        WHERE property_id = ? AND expense_date = ? AND amount = ?
@@ -1101,10 +1099,7 @@ class Database:
                     (property_id, expense_date, amount, category, comment, external_key, now, now, synced_at, raw),
                 )
             else:
-                target_property_id = (
-                    row["property_id"]
-                    if unallocated and row["property_id"] != property_id else property_id
-                )
+                target_property_id = row["property_id"] if preserve_property else property_id
                 conn.execute(
                     """UPDATE expenses SET property_id = ?, expense_date = ?, amount = ?, category = ?,
                        comment = ?, source = 'RealtyCalendar', external_key = ?, updated_at = ?,
@@ -1112,10 +1107,74 @@ class Database:
                     (target_property_id, expense_date, amount, category, comment, external_key, now,
                      synced_at, raw, row["id"]),
                 )
-        return status
 
-    def mark_missing_site_expenses(self, start, end, seen_ids, synced_at):
-        seen_keys = [f"realtycalendar:{item_id}" for item_id in seen_ids]
+    def upsert_site_expense(self, item, synced_at):
+        apartments = item.get("apartments") or []
+        base_key = f"realtycalendar:{item['id']}"
+        if len(apartments) <= 1:
+            property_id = (
+                self.ensure_property(apartments[0].get("title_or_address"), apartments[0].get("id"))
+                if apartments else self.ensure_property("Нераспределённые расходы сайта", None)
+            )
+            self._upsert_site_expense_row(
+                item, property_id, base_key, money(item.get("amount")), item.get("comment") or "",
+                synced_at, preserve_property=not apartments, match_local=True,
+            )
+            return "allocated" if apartments else "unallocated"
+
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE expenses SET is_deleted = 1, updated_at = ?
+                   WHERE external_key = ?""",
+                (now, base_key),
+            )
+        total_cents = int(round(money(item.get("amount")) * 100))
+        base_cents, remainder = divmod(total_cents, len(apartments))
+        original_comment = item.get("comment") or ""
+        comment = (
+            f"{original_comment} · " if original_comment else ""
+        ) + "равное распределение общего расхода"
+        for index, apartment in enumerate(apartments):
+            property_id = self.ensure_property(
+                apartment.get("title_or_address"), apartment.get("id")
+            )
+            share_cents = base_cents + (1 if index < remainder else 0)
+            self._upsert_site_expense_row(
+                item, property_id, f"{base_key}:{apartment['id']}", money(share_cents / 100),
+                comment, synced_at, preserve_property=True,
+            )
+        return "allocated"
+
+    def migrate_unallocated_site_expenses(self):
+        with self.connect() as conn:
+            rows = [dict(row) for row in conn.execute(
+                """SELECT e.id, e.raw_json, e.last_seen_at FROM expenses e
+                   JOIN properties p ON p.id = e.property_id
+                   WHERE p.name = ? AND e.source = 'RealtyCalendar'
+                     AND e.local_deleted = 0 AND e.is_deleted = 0""",
+                ("Нераспределённые расходы сайта",),
+            )]
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        for row in rows:
+            try:
+                item = json.loads(row["raw_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if item.get("id") and item.get("apartments"):
+                self.upsert_site_expense(item, row["last_seen_at"] or now)
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE properties SET active = 0 WHERE name = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM expenses WHERE property_id = properties.id
+                         AND local_deleted = 0 AND is_deleted = 0
+                   )""",
+                ("Нераспределённые расходы сайта",),
+            )
+
+    def mark_missing_site_expenses(self, start, end, seen_keys, synced_at):
+        seen_keys = set(seen_keys)
         with self.connect() as conn:
             rows = conn.execute(
                 """SELECT id, external_key FROM expenses WHERE source = 'RealtyCalendar'

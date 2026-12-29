@@ -280,16 +280,16 @@ def sync(db_path, credentials_path, start=None, end=None, payments_start=None, p
                     notify(f"{month_start:%m.%Y} ({month_number}/{len(months)}): чтение расходов…")
                     expense_items = client.list_expenses(payment_start, payment_end)
                     synced_at = datetime.now().astimezone().isoformat(timespec="seconds")
-                    seen_expense_ids = []
+                    seen_expense_keys = set()
                     for item in expense_items:
-                        seen_expense_ids.append(item["id"])
+                        seen_expense_keys.update(db.site_expense_external_keys(item))
                         synced_at = datetime.now().astimezone().isoformat(timespec="seconds")
                         status = db.upsert_site_expense(item, synced_at)
                         expenses_count += 1
                         month_expenses += 1
                         if status == "unallocated":
                             unallocated_count += 1
-                    db.mark_missing_site_expenses(payment_start, payment_end, seen_expense_ids, synced_at)
+                    db.mark_missing_site_expenses(payment_start, payment_end, seen_expense_keys, synced_at)
                 notify(f"{month_start:%m.%Y}: автоматический расчёт чистого дохода…")
                 for booking_id in month_booking_ids:
                     db.recalculate_payment_net_amounts(booking_id)
