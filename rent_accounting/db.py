@@ -49,21 +49,26 @@ def allocate_booking(booking, period_start, period_end):
     overlap_start = max(checkin, period_start)
     overlap_end = min(effective_checkout, period_end + timedelta(days=1))
     allocated_nights = max(0, (overlap_end - overlap_start).days)
-    additional = money(booking["additional_amount"])
-    additional_allocated = additional if period_start <= checkin <= period_end else 0
-    lodging = money(booking["gross_amount"] - additional)
+    base_gross = money(booking.get("original_gross_amount", booking["gross_amount"]))
+    base_additional = money(booking.get("original_additional_amount", booking["additional_amount"]))
+    base_commission = money(
+        booking.get("original_platform_commission", booking["platform_commission"])
+    )
+    additional_allocated = base_additional if period_start <= checkin <= period_end else 0
+    lodging = money(base_gross - base_additional)
     if full_nights > 0:
         ratio = allocated_nights / full_nights
         lodging_allocated = money(lodging * ratio)
-        commission_allocated = money(booking["platform_commission"] * ratio)
+        commission_allocated = money(base_commission * ratio)
     else:
         lodging_allocated = 0
         commission_allocated = 0
     gross_allocated = money(lodging_allocated + additional_allocated)
     result.update({
         "original_nights": full_nights,
-        "original_gross_amount": booking["gross_amount"],
-        "original_platform_commission": booking["platform_commission"],
+        "original_gross_amount": base_gross,
+        "original_additional_amount": base_additional,
+        "original_platform_commission": base_commission,
         "original_net_amount": booking["net_amount"],
         "effective_checkout": effective_checkout.isoformat(),
         "effective_nights": allocated_nights,
@@ -71,7 +76,7 @@ def allocate_booking(booking, period_start, period_end):
         "gross_amount": gross_allocated,
         "platform_commission": commission_allocated,
         "net_amount": money(gross_allocated - commission_allocated),
-        "is_prorated": allocated_nights != full_nights or additional_allocated != additional,
+        "is_prorated": allocated_nights != full_nights or additional_allocated != base_additional,
     })
     return result
 

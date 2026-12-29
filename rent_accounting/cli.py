@@ -77,7 +77,7 @@ def main():
             raise SystemExit("Объект не найден")
         data = db.report_data(prop["id"], args.month)
         path = default_owner_path(ROOT, data)
-        export_owner_report(data, path)
+        export_owner_report(data, path, db)
         print(path)
     elif args.command == "import-expenses":
         imported, duplicates = import_owner_expenses(db, args.file, args.property)

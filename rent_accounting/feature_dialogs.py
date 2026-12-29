@@ -5,52 +5,17 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .db import money
+from .ui import ModalWindow
 from .services.backup import create_backup, list_backups
 from .services.delivery import save_sending_settings, send_report
 from .services.custom_rules import FIELDS
 
 
-class FeatureModal(tk.Toplevel):
+class FeatureModal(ModalWindow):
     def __init__(self, parent, title):
-        super().__init__(parent)
+        super().__init__(parent, title, release_previous_grab=True)
         self.parent = parent
         self.db = parent.db
-        self.title(title)
-        self.transient(parent)
-        self.previous_grab = self.grab_current()
-        if self.previous_grab:
-            self.previous_grab.grab_release()
-        self.grab_set()
-        self.body = ttk.Frame(self, padding=14)
-        self.body.pack(fill="both", expand=True)
-        self.after_idle(self.fit_to_screen)
-
-    def fit_to_screen(self):
-        self.update_idletasks()
-        screen_width = self.winfo_screenwidth()
-        screen_height = self.winfo_screenheight()
-        width = min(max(self.winfo_width(), self.winfo_reqwidth()), screen_width - 40)
-        height = min(max(self.winfo_height(), self.winfo_reqheight()), screen_height - 80)
-        width = max(420, width)
-        height = max(300, height)
-        x = max(0, (screen_width - width) // 2)
-        y = max(0, (screen_height - height) // 2)
-        self.geometry(f"{width}x{height}+{x}+{y}")
-
-    def field(self, row, label, value=""):
-        ttk.Label(self.body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
-        variable = tk.StringVar(value=str(value))
-        ttk.Entry(self.body, textvariable=variable, width=42).grid(row=row, column=1, sticky="ew", pady=5)
-        return variable
-
-    def destroy(self):
-        previous = self.previous_grab
-        super().destroy()
-        try:
-            if previous and previous.winfo_exists():
-                previous.grab_set()
-        except tk.TclError:
-            pass
 
 
 class ReportPreviewDialog(FeatureModal):
@@ -64,12 +29,17 @@ class ReportPreviewDialog(FeatureModal):
         )
         ttk.Label(self.body, text=summary, font=("Segoe UI Semibold", 11), wraplength=1000).pack(anchor="w", pady=6)
         columns = ("id", "dates", "property", "guest", "nights", "gross", "commission", "net")
-        tree = ttk.Treeview(self.body, columns=columns, show="headings")
+        table_frame = ttk.Frame(self.body)
+        table_frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(table_frame, columns=columns, show="headings")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
         for key, title, width in zip(columns, ("ID", "Период", "Объект", "Гость", "Ночей", "Сумма", "Комиссия", "Без комиссии"),
                                      (90, 150, 180, 170, 60, 100, 100, 110)):
             tree.heading(key, text=title)
             tree.column(key, width=width)
-        tree.pack(fill="both", expand=True)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
         for item in data["bookings"]:
             tree.insert("", "end", values=(
                 item["id"], f"{item['checkin']} — {item['checkout']}", item["property_name"],
@@ -227,11 +197,16 @@ class BackupManagerDialog(FeatureModal):
         ttk.Button(buttons, text="Восстановить выбранную", style="Accent.TButton",
                    command=self.restore).pack(side="left", padx=6)
         ttk.Button(buttons, text="Открыть папку", command=self.open_folder).pack(side="left")
-        self.tree = ttk.Treeview(self.body, columns=("name", "created", "size"), show="headings")
+        table_frame = ttk.Frame(self.body)
+        table_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(table_frame, columns=("name", "created", "size"), show="headings")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
         for key, title, width in (("name", "Файл", 360), ("created", "Создана", 220), ("size", "Размер", 120)):
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, anchor="w")
-        self.tree.pack(fill="both", expand=True)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
         self.refresh()
 
     def refresh(self):
@@ -278,7 +253,6 @@ class RulesDialog(FeatureModal):
     def __init__(self, parent):
         super().__init__(parent, "Правила контроля и комиссии")
         self.geometry("1100x760")
-        self.minsize(1000, 700)
         self.notebook = ttk.Notebook(self.body)
         self.notebook.pack(fill="both", expand=True)
         self.commission_tab = ttk.Frame(self.notebook, padding=10)

@@ -40,7 +40,7 @@ def generate_owner_reports(db, rows, root):
         data = row["data"]
         base = default_owner_path(root, data)
         path = Path(base).parent / "Пакеты" / f"{data['start']}_{data['end']}" / Path(base).name
-        export_owner_report(data, path)
+        export_owner_report(data, path, db)
         paths[row["owner"]["id"]] = path
     return paths
 
@@ -54,7 +54,7 @@ def fix_owner_reports(db, rows, root):
         path = Path(base).parent / "Пакеты" / f"{data['start']}_{data['end']}" / (
             f"{Path(base).stem}_v{timestamp}_{row['owner']['id']}.xlsx"
         )
-        export_owner_report(data, path)
+        export_owner_report(data, path, db)
         closure_id, version = create_closure(db, data, path)
         closure_ids[row["owner"]["id"]] = (closure_id, version)
     return closure_ids

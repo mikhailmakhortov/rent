@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 from .db import Database, money, period_bounds
+from .ui import ModalWindow
 from .importers import apply_known_report_rules, import_owner_expenses
 from .feature_dialogs import (
     BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, MassPaymentDialog, ReportPreviewDialog,
@@ -87,8 +88,13 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Учёт аренды")
-        self.geometry("1360x820")
-        self.minsize(1100, 700)
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        max_width = max(800, screen_width - 40)
+        max_height = max(500, screen_height - 60)
+        self.minsize(min(1000, max_width), min(620, max_height))
+        width = min(1360, max_width)
+        height = min(820, max_height)
+        self.geometry(f"{width}x{height}+{(screen_width - width) // 2}+{(screen_height - height) // 2}")
         self.configure(bg="#F4F7FB")
         self.db = Database(DB_PATH)
         create_backup(DB_PATH)
@@ -1139,7 +1145,10 @@ class App(tk.Tk):
         window.title(f"История брони {booking_id}")
         window.geometry("850x500")
         text = tk.Text(window, wrap="word", font=("Consolas", 10))
-        text.pack(fill="both", expand=True, padx=8, pady=8)
+        scrollbar = ttk.Scrollbar(window, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scrollbar.set)
+        text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        scrollbar.pack(side="right", fill="y", padx=(0, 8), pady=8)
         for row in rows:
             text.insert("end", f"{row['changed_at']} — {row['event_type']}\n")
             try:
@@ -1442,7 +1451,7 @@ class App(tk.Tk):
         try:
             data = self.current_owner_data()
             path = default_owner_path(ROOT, data)
-            export_owner_report(data, path)
+            export_owner_report(data, path, self.db)
             self.status_var.set(f"Файл сохранён: {path}")
             if messagebox.askyesno("Отчёт собственнику", f"Отчёт сохранён:\n{path}\n\nОткрыть файл?"):
                 os.startfile(path)
@@ -1460,7 +1469,7 @@ class App(tk.Tk):
             data = self.current_owner_data()
             base = default_owner_path(ROOT, data)
             version_path = base.with_name(f"{base.stem}_v{datetime.now():%Y%m%d-%H%M%S-%f}.xlsx")
-            export_owner_report(data, version_path)
+            export_owner_report(data, version_path, self.db)
             closure_id, version = create_closure(self.db, data, version_path)
             self.refresh_all()
             self.status_var.set(f"Отчёт зафиксирован: версия {version}, ID {closure_id}")
@@ -1894,13 +1903,23 @@ class CalendarPopup(tk.Toplevel):
         self.configure(bg="#FFFFFF")
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
+        self.popup_parent = parent
         self.body = ttk.Frame(self, style="Card.TFrame", padding=12)
         self.body.pack(fill="both", expand=True)
         self.render()
+
+    def _place_near_parent(self):
         self.update_idletasks()
-        x = parent.winfo_rootx()
-        y = parent.winfo_rooty() + parent.winfo_height() + 4
-        self.geometry(f"+{x}+{y}")
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        width = min(self.winfo_reqwidth(), screen_width - 20)
+        height = min(self.winfo_reqheight(), screen_height - 60)
+        x = self.popup_parent.winfo_rootx()
+        y = self.popup_parent.winfo_rooty() + self.popup_parent.winfo_height() + 4
+        if y + height > screen_height - 50:
+            y = self.popup_parent.winfo_rooty() - height - 4
+        x = max(4, min(x, screen_width - width - 4))
+        y = max(4, min(y, screen_height - height - 4))
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     def render(self):
         for child in self.body.winfo_children():
@@ -1936,6 +1955,7 @@ class CalendarPopup(tk.Toplevel):
                 )
                 button.grid(row=row, column=column, padx=2, pady=2, sticky="nsew")
         ttk.Button(self.body, text="Сегодня", command=self.select_today).pack(pady=(10, 0))
+        self._place_near_parent()
 
     def move(self, offset):
         self.month += offset
@@ -1971,13 +1991,12 @@ class DateRangePopup(tk.Toplevel):
         self.configure(bg="#FFFFFF")
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
+        self.popup_parent = parent
+        screen_width = self.winfo_screenwidth()
+        self.month_count = 3 if screen_width >= 1200 else 2 if screen_width >= 850 else 1
         self.body = ttk.Frame(self, style="Card.TFrame", padding=14)
         self.body.pack(fill="both", expand=True)
         self.render()
-        self.update_idletasks()
-        x = max(10, parent.winfo_rootx() - 300)
-        y = parent.winfo_rooty() + parent.winfo_height() + 5
-        self.geometry(f"+{x}+{y}")
 
     @staticmethod
     def shift_month(value, offset):
@@ -1996,9 +2015,9 @@ class DateRangePopup(tk.Toplevel):
             ("Последние 3 месяца", "three_months"), (f"{today.year} год", "this_year"),
             (f"{today.year - 1} год", "previous_year"),
         ]
-        for column, (label, key) in enumerate(items):
+        for index, (label, key) in enumerate(items):
             ttk.Button(presets, text=label, command=lambda k=key: self.apply_preset(k)).grid(
-                row=0, column=column, padx=2, sticky="ew"
+                row=index // 4, column=index % 4, padx=2, pady=2, sticky="ew"
             )
         navigation = ttk.Frame(self.body, style="Card.TFrame")
         navigation.pack(fill="x")
@@ -2006,7 +2025,7 @@ class DateRangePopup(tk.Toplevel):
         ttk.Button(navigation, text="→", width=3, command=lambda: self.move(1)).pack(side="right")
         months = ttk.Frame(self.body, style="Card.TFrame")
         months.pack(fill="x")
-        for offset in range(3):
+        for offset in range(self.month_count):
             month = self.shift_month(self.visible_start, offset)
             month_frame = ttk.Frame(months, style="Card.TFrame", padding=12)
             month_frame.pack(side="left", fill="both", expand=True)
@@ -2018,6 +2037,20 @@ class DateRangePopup(tk.Toplevel):
         text = f"{self.draft_start:%d.%m.%Y}  —  {self.draft_end:%d.%m.%Y}   ·   {days} {day_word}"
         ttk.Label(footer, text=text, style="CalendarTitle.TLabel").pack(side="left")
         ttk.Button(footer, text="Применить", style="Accent.TButton", command=self.apply).pack(side="right")
+        self._place_near_parent()
+
+    def _place_near_parent(self):
+        self.update_idletasks()
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        width = min(self.winfo_reqwidth(), screen_width - 24)
+        height = min(self.winfo_reqheight(), screen_height - 70)
+        x = self.popup_parent.winfo_rootx() - 250
+        y = self.popup_parent.winfo_rooty() + self.popup_parent.winfo_height() + 5
+        if y + height > screen_height - 50:
+            y = self.popup_parent.winfo_rooty() - height - 5
+        x = max(8, min(x, screen_width - width - 8))
+        y = max(8, min(y, screen_height - height - 8))
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     def render_month(self, parent, month):
         ttk.Label(parent, text=f"{CalendarPopup.MONTHS[month.month - 1]} {month.year}",
@@ -2092,33 +2125,8 @@ class DateRangePopup(tk.Toplevel):
         self.destroy()
 
 
-class Modal(tk.Toplevel):
-    def __init__(self, parent, title):
-        super().__init__(parent)
-        self.title(title)
-        self.transient(parent)
-        self.grab_set()
-        self.resizable(True, True)
-        self.body = ttk.Frame(self, padding=14)
-        self.body.pack(fill="both", expand=True)
-        self.after_idle(self.fit_to_screen)
-
-    def fit_to_screen(self):
-        self.update_idletasks()
-        screen_width = self.winfo_screenwidth()
-        screen_height = self.winfo_screenheight()
-        width = min(max(self.winfo_width(), self.winfo_reqwidth(), 460), screen_width - 40)
-        height = min(max(self.winfo_height(), self.winfo_reqheight(), 320), screen_height - 80)
-        x = max(0, (screen_width - width) // 2)
-        y = max(0, (screen_height - height) // 2)
-        self.geometry(f"{width}x{height}+{x}+{y}")
-
-    def field(self, row, label, value="", show=None):
-        ttk.Label(self.body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
-        variable = tk.StringVar(value=str(value))
-        entry = ttk.Entry(self.body, textvariable=variable, width=42, show=show)
-        entry.grid(row=row, column=1, sticky="ew", pady=5)
-        return variable
+class Modal(ModalWindow):
+    pass
 
 
 class SettingsDialog(Modal):
