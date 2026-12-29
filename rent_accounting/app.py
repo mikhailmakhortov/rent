@@ -2474,7 +2474,7 @@ class ExpenseDialog(Modal):
             amount = float(self.amount.get().replace(" ", "").replace(",", "."))
             if self.item:
                 self.db.update_expense(self.item["id"], self.date.get(), amount,
-                                       self.category.get(), self.comment.get())
+                                       self.category.get(), self.comment.get(), prop["id"])
             else:
                 self.db.add_expense(prop["id"], self.date.get(), amount,
                                     self.category.get(), self.comment.get())

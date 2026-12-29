@@ -1067,10 +1067,14 @@ class Database:
 
     def upsert_site_expense(self, item, synced_at):
         apartments = item.get("apartments") or []
-        if len(apartments) != 1:
-            return False
-        apartment = apartments[0]
-        property_id = self.ensure_property(apartment.get("title_or_address"), apartment.get("id"))
+        unallocated = len(apartments) != 1
+        if unallocated:
+            property_id = self.ensure_property("Нераспределённые расходы сайта", None)
+            status = "unallocated"
+        else:
+            apartment = apartments[0]
+            property_id = self.ensure_property(apartment.get("title_or_address"), apartment.get("id"))
+            status = "allocated"
         category = (item.get("expense_category") or {}).get("title") or "Прочее"
         expense_date = item.get("paid_at")
         amount = money(item.get("amount"))
@@ -1079,11 +1083,14 @@ class Database:
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         raw = canonical_json(item)
         with self.connect() as conn:
-            row = conn.execute("SELECT id FROM expenses WHERE external_key = ?", (external_key,)).fetchone()
+            row = conn.execute(
+                "SELECT id, property_id FROM expenses WHERE external_key = ?", (external_key,)
+            ).fetchone()
             if row is None:
                 row = conn.execute(
-                    """SELECT id FROM expenses WHERE property_id = ? AND expense_date = ? AND amount = ?
-                       AND lower(trim(category)) = lower(trim(?)) AND external_key IS NULL""",
+                    """SELECT id, property_id FROM expenses
+                       WHERE property_id = ? AND expense_date = ? AND amount = ?
+                         AND lower(trim(category)) = lower(trim(?)) AND external_key IS NULL""",
                     (property_id, expense_date, amount, category),
                 ).fetchone()
             if row is None:
@@ -1094,14 +1101,18 @@ class Database:
                     (property_id, expense_date, amount, category, comment, external_key, now, now, synced_at, raw),
                 )
             else:
+                target_property_id = (
+                    row["property_id"]
+                    if unallocated and row["property_id"] != property_id else property_id
+                )
                 conn.execute(
                     """UPDATE expenses SET property_id = ?, expense_date = ?, amount = ?, category = ?,
                        comment = ?, source = 'RealtyCalendar', external_key = ?, updated_at = ?,
                        is_deleted = 0, last_seen_at = ?, raw_json = ? WHERE id = ?""",
-                    (property_id, expense_date, amount, category, comment, external_key, now,
+                    (target_property_id, expense_date, amount, category, comment, external_key, now,
                      synced_at, raw, row["id"]),
                 )
-        return True
+        return status
 
     def mark_missing_site_expenses(self, start, end, seen_ids, synced_at):
         seen_keys = [f"realtycalendar:{item_id}" for item_id in seen_ids]
@@ -1142,17 +1153,24 @@ class Database:
                 (int(bool(deleted)), record_id),
             )
 
-    def update_expense(self, expense_id, expense_date, amount, category, comment):
+    def update_expense(self, expense_id, expense_date, amount, category, comment, property_id=None):
         amount = money(amount)
         if amount <= 0:
             raise ValueError("Сумма расхода должна быть больше нуля")
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         with self.connect() as conn:
-            conn.execute(
-                """UPDATE expenses SET expense_date = ?, amount = ?, category = ?, comment = ?, updated_at = ?
-                   WHERE id = ?""",
-                (expense_date, amount, category.strip(), comment.strip(), now, expense_id),
-            )
+            if property_id is None:
+                conn.execute(
+                    """UPDATE expenses SET expense_date = ?, amount = ?, category = ?, comment = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (expense_date, amount, category.strip(), comment.strip(), now, expense_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE expenses SET property_id = ?, expense_date = ?, amount = ?, category = ?,
+                       comment = ?, updated_at = ? WHERE id = ?""",
+                    (property_id, expense_date, amount, category.strip(), comment.strip(), now, expense_id),
+                )
 
     def delete_expense(self, expense_id):
         self.set_local_deleted("expense", expense_id, True)

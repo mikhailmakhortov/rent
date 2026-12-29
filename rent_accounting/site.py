@@ -284,10 +284,10 @@ def sync(db_path, credentials_path, start=None, end=None, payments_start=None, p
                     for item in expense_items:
                         seen_expense_ids.append(item["id"])
                         synced_at = datetime.now().astimezone().isoformat(timespec="seconds")
-                        if db.upsert_site_expense(item, synced_at):
-                            expenses_count += 1
-                            month_expenses += 1
-                        else:
+                        status = db.upsert_site_expense(item, synced_at)
+                        expenses_count += 1
+                        month_expenses += 1
+                        if status == "unallocated":
                             unallocated_count += 1
                     db.mark_missing_site_expenses(payment_start, payment_end, seen_expense_ids, synced_at)
                 notify(f"{month_start:%m.%Y}: автоматический расчёт чистого дохода…")
