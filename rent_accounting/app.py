@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 from .db import BOOKING_MONEY_FIELDS, Database, money, period_bounds
-from .ui import ModalWindow
+from .ui import ModalWindow, StyledMenu, install_standard_editing
 from .importers import apply_known_report_rules, import_owner_expenses
 from .feature_dialogs import (
     BackupManagerDialog, DeliveryDialog, ExpenseTemplateDialog, MassPaymentDialog, ReportPreviewDialog,
@@ -88,6 +88,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Учёт аренды")
+        install_standard_editing(self)
         screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
         max_width = max(800, screen_width - 40)
         max_height = max(500, screen_height - 60)
@@ -104,6 +105,8 @@ class App(tk.Tk):
         self.owner_var = tk.StringVar(value="Все собственники")
         self.property_var = tk.StringVar(value="Все объекты")
         self.search_var = tk.StringVar()
+        self._search_debounce_job = None
+        self._last_applied_search = ""
         self.status_var = tk.StringVar(value="Локальная база готова")
         self.last_sync_error = ""
         self.watch_running = False
@@ -117,6 +120,7 @@ class App(tk.Tk):
         self._configure_styles()
         self.apply_saved_density()
         self._build()
+        self.search_var.trace_add("write", lambda *args: self._schedule_dynamic_search())
         self.reload_properties()
         self.refresh_all()
         self.bind("<Control-p>", lambda event: self.toggle_payments())
@@ -172,8 +176,8 @@ class App(tk.Tk):
         style.configure("Treeview.Heading", background="#E8EEF6", foreground="#334155",
                         padding=(10, 10), font=("Segoe UI Semibold", 9), relief="flat",
                         bordercolor="#CBD5E1")
-        style.map("Treeview", background=[("selected", "#DBEAFE")],
-                  foreground=[("selected", "#1E3A8A")])
+        style.map("Treeview", background=[("selected", "#1E3A8A")],
+                  foreground=[("selected", "#FFFFFF")])
 
     def set_density(self, mode, save=True):
         font_size, row_height = {"compact": (9, 25), "normal": (10, 32), "large": (11, 39)}[mode]
@@ -186,40 +190,39 @@ class App(tk.Tk):
         self.set_density(self.db.get_meta("table_density", "normal"), save=False)
 
     def _build(self):
-        header = ttk.Frame(self, style="Card.TFrame", padding=(20, 14))
-        header.pack(fill="x")
-        titles = ttk.Frame(header, style="Card.TFrame")
-        titles.pack(side="left")
-        ttk.Label(titles, text="Учёт аренды", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(titles, text="Локальная база · автоматическая комиссия · отчёты собственникам",
-                  style="Subtitle.TLabel").pack(anchor="w", pady=(2, 0))
-        self.search_entry = ttk.Entry(header, textvariable=self.search_var, width=24)
-        self.search_entry.pack(side="right", padx=6)
-        self.search_entry.bind("<Return>", lambda event: self.refresh_all())
-        ttk.Label(header, text="Поиск", style="Card.TLabel").pack(side="right")
-        ttk.Button(header, text="Синхронизировать", style="Accent.TButton",
-                   command=self.start_sync).pack(side="right")
-        ttk.Button(header, text="Настройки", command=self.open_settings).pack(side="right", padx=8)
-
-        filters = ttk.Frame(self, style="Card.TFrame", padding=14)
-        filters.pack(fill="x", padx=16, pady=(12, 8))
+        header = ttk.Frame(self, style="Card.TFrame", padding=(14, 10))
+        header.pack(fill="x", pady=(0, 4))
+        filters = ttk.Frame(header, style="Card.TFrame")
+        filters.pack(side="left", fill="x", expand=True)
+        ttk.Label(filters, text="Период", style="Card.TLabel").pack(side="left", padx=(0, 5))
         self.range_entry = DateRangeEntry(filters, self.from_var, self.to_var, self.refresh_all)
-        self.range_entry.pack(side="left", padx=(0, 6))
-        ttk.Label(filters, text="Собственник", style="Card.TLabel").pack(side="left", padx=(12, 4))
-        self.owner_box = ttk.Combobox(filters, textvariable=self.owner_var, state="readonly", width=20)
+        self.range_entry.button.configure(width=21)
+        self.range_entry.pack(side="left")
+        ttk.Label(filters, text="Собственник", style="Card.TLabel").pack(side="left", padx=(12, 5))
+        self.owner_box = ttk.Combobox(filters, textvariable=self.owner_var, state="readonly", width=18)
         self.owner_box.pack(side="left")
         self.owner_box.bind("<<ComboboxSelected>>", lambda event: self.owner_selected())
-        ttk.Label(filters, text="Объект", style="Card.TLabel").pack(side="left", padx=(10, 4))
-        self.property_box = ttk.Combobox(filters, textvariable=self.property_var, state="readonly", width=25)
+        ttk.Label(filters, text="Объект", style="Card.TLabel").pack(side="left", padx=(12, 5))
+        self.property_box = ttk.Combobox(filters, textvariable=self.property_var, state="readonly", width=22)
         self.property_box.pack(side="left")
         self.property_box.bind("<<ComboboxSelected>>", lambda event: self.refresh_all())
-        self.saved_button = ttk.Menubutton(filters, text="Мои фильтры")
-        self.saved_menu = tk.Menu(self.saved_button, tearoff=False)
-        self.saved_button.configure(menu=self.saved_menu)
-        self.saved_button.pack(side="right")
+
+        search_group = ttk.Frame(filters, style="Card.TFrame")
+        search_group.pack(side="left", padx=(12, 0))
+        ttk.Label(search_group, text="Поиск", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        self.search_entry = ttk.Entry(search_group, textvariable=self.search_var, width=19)
+        self.search_entry.pack(side="left")
+        self.search_entry.bind("<Return>", lambda event: self.refresh_all())
+
+        actions = ttk.Frame(header, style="Card.TFrame")
+        actions.pack(side="right")
+        ttk.Button(actions, text="Настройки", command=self.open_settings).pack(side="left")
+        ttk.Button(actions, text="Синхронизировать", style="Accent.TButton",
+                   command=self.start_sync).pack(side="left", padx=(8, 0))
+        self.saved_menu = StyledMenu(self)
 
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=16, pady=8)
+        self.notebook.pack(fill="both", expand=True, padx=14, pady=(4, 8))
         self._summary_tab()
         self._bookings_tab()
         self._payments_tab()
@@ -229,15 +232,210 @@ class App(tk.Tk):
         self._owners_tab()
         self._bank_tab()
         self._report_history_tab()
+        self._setup_context_menus()
+        self.global_action_button = ttk.Button(
+            self.notebook, text="Действия ▸", command=self.toggle_active_action_panel
+        )
+        self.global_action_button.place(relx=1.0, x=-8, y=5, anchor="ne")
+        self.global_action_button.lift()
+        self.notebook.bind("<<NotebookTabChanged>>", lambda event: self._update_global_action_button(), add="+")
+        self.control_center_notebook.bind("<<NotebookTabChanged>>", lambda event: self._update_global_action_button(), add="+")
+        self._update_global_action_button()
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(16, 7),
                   foreground="#475569").pack(fill="x", side="bottom")
+
+    def _setup_context_menus(self):
+        self.summary_tree.set_row_menu(lambda: [
+            ("Открыть объект в отчётах", self.open_summary_object),
+            ("Платежи к проверке", lambda: self._select_tab_by_title("Платежи")),
+            ("Перейти к сверке", lambda: self._select_tab_by_title("Контроль")),
+            ("Перейти в банк", lambda: self._select_tab_by_title("Банк")),
+            ("Выгрузить общую сводку", self.export_summary),
+        ])
+        self.bookings_tree.set_row_menu(lambda: [
+            ("Изменить бронь", self.edit_booking),
+            ("Открыть платежи брони", self.open_booking_payments),
+            ("Прочитано", lambda: self.mark_selected_read(self.bookings_tree, "booking")),
+            ("-", None),
+            ("Удалить / вернуть", self.toggle_bookings_deleted),
+        ])
+        self.payments_tree.set_row_menu(lambda: [
+            ("Изменить платёж", self.edit_payment),
+            ("Провести / снять отметку", self.toggle_payments, "Ctrl+P"),
+            ("Изменить выбранные…", self.edit_selected_payments),
+            ("Прочитано", lambda: self.mark_selected_read(self.payments_tree, "payment")),
+            ("-", None),
+            ("Удалить / вернуть", self.toggle_payments_deleted),
+            ("Провести все видимые…", self.review_all_visible),
+        ])
+        self.reviews_tree.set_row_menu(lambda: [
+            ("Открыть корректировку", self.edit_review_booking),
+            ("Принять данные сайта", lambda: self.resolve_review(True)),
+            ("Оставить локальные", lambda: self.resolve_review(False)),
+            ("История брони", self.show_booking_history),
+        ])
+        self.expenses_tree.set_row_menu(lambda: [
+            ("Изменить расход", self.edit_expense),
+            ("Добавить расход", self.add_expense),
+            ("Шаблон расхода", lambda: ExpenseTemplateDialog(self)),
+            ("Общий расход", self.add_shared_expense),
+            ("Импорт из старого Excel", self.import_expenses),
+            ("-", None),
+            ("Удалить / вернуть", self.toggle_expense_deleted),
+        ])
+        self.adjustments_tree.set_row_menu(lambda: [
+            ("Сформировать Excel", self.export_owner),
+            ("Предпросмотр отчёта", self.preview_owner),
+            ("Зафиксировать версию", self.close_owner_period),
+            ("Отправить отчёт…", self.send_owner_report),
+            ("Настроить отправку", lambda: SendingSettingsDialog(self)),
+            ("Проценты и реквизиты", self.edit_property),
+            ("Назначить объекты собственнику", self.assign_owner),
+            ("Добавить корректировку", self.add_adjustment),
+            ("-", None),
+            ("Удалить выбранную корректировку", self.delete_adjustment),
+        ])
+        self.bank_tree.set_row_menu(lambda: [
+            ("Повторить сопоставление", self.rematch_bank),
+            ("Импорт CSV / Excel…", self.import_bank),
+        ])
+        self.control_tree.set_row_menu(lambda: [
+            ("Перейти к броне", lambda: self.open_anomaly_target(1)),
+            ("Показать платежи", lambda: self.open_anomaly_target(2)),
+            ("Открыть корректировку", self.edit_anomaly),
+            ("Провести связанные", self.conduct_anomaly_payments),
+            ("Отложить на 7 дней", self.snooze_anomaly),
+            ("Назначить ответственного", self.assign_anomaly_responsible),
+        ])
+        self.closures_tree.set_row_menu(lambda: [
+            ("Открыть файл отчёта", self.open_closure_report),
+        ])
+        self.batch_tree.set_row_menu(lambda: [
+            ("Предпросмотр отчёта", self.preview_batch_owner),
+            ("Зафиксировать выбранные…", self.fix_report_batch),
+            ("-", None),
+            ("Отправить выбранные…", self.send_report_batch),
+            ("Сформировать все", self.generate_report_batch),
+        ])
+        self.owners_tree.set_row_menu(lambda: [
+            ("Изменить контакты", self.edit_owner),
+            ("Назначить объекты", self.assign_selected_owner),
+            ("Открыть отчёты собственника", self.open_owner_reports),
+            ("Добавить собственника…", self.add_owner),
+        ])
+
+    def _select_tab_by_title(self, title):
+        for index in range(self.notebook.index("end")):
+            if self.notebook.tab(index, "text") == title:
+                self.notebook.select(index)
+                return
+
+    def open_booking_payments(self):
+        selected = self.bookings_tree.selection()
+        if len(selected) != 1:
+            messagebox.showinfo("Бронь", "Выберите одну бронь")
+            return
+        self.owner_var.set("Все собственники")
+        self.update_property_values()
+        self.property_var.set("Все объекты")
+        self.from_var.set("2000-01-01")
+        self.to_var.set("2100-12-31")
+        self.search_var.set(str(selected[0]))
+        self.refresh_all()
+        self._select_tab_by_title("Платежи")
+
+    def open_summary_object(self):
+        selected = self.summary_tree.selection()
+        if not selected:
+            return
+        name = str(self.summary_tree.item(selected[0], "values")[0])
+        self.owner_var.set("Все собственники")
+        self.update_property_values()
+        self.property_var.set(name)
+        self.refresh_all()
+        self._select_tab_by_title("Отчёты")
+
+    def open_owner_reports(self):
+        owner = self.selected_directory_owner()
+        if not owner:
+            return
+        self.owner_var.set(owner["full_name"])
+        self.update_property_values()
+        self.property_var.set("Все объекты")
+        self.refresh_all()
+        self._select_tab_by_title("Отчёты")
+
+    def _action_panel(self, frame, key, pady=4):
+        if not hasattr(self, "_action_panels"):
+            self._action_panels = {}
+        panel = ttk.Frame(frame)
+        panel.pack(fill="x")
+        panel.pack_propagate(False)
+        content = ttk.Frame(panel)
+        expanded = self.db.get_meta(f"action_panel_{key}", "0") == "1"
+        self._action_panels[key] = (panel, content, frame, expanded, pady)
+        self._apply_action_panel(key)
+        return content
+
+    def _apply_action_panel(self, key):
+        panel, content, frame, expanded, pady = self._action_panels[key]
+        top_pad = pady if isinstance(pady, (int, float)) else 4
+        if expanded:
+            panel.configure(height=1)
+            panel.pack_configure(pady=(top_pad, 0))
+            content.pack(fill="x")
+            panel.update_idletasks()
+            content.update_idletasks()
+            panel.configure(height=max(1, content.winfo_reqheight() + 4))
+        else:
+            content.pack_forget()
+            panel.pack_configure(pady=0)
+            panel.configure(height=1)
+
+    def _top_level_tab(self, widget):
+        current = widget
+        while current.master is not self.notebook and current.master is not None:
+            current = current.master
+        return current
+
+    def _active_action_keys(self):
+        selected = self.notebook.select()
+        inner_selected = self.control_center_notebook.select()
+        return [
+            key for key, (panel, content, frame, expanded, pady) in self._action_panels.items()
+            if str(self._top_level_tab(frame)) == selected
+            and (str(frame) == selected or str(frame) == inner_selected)
+        ]
+
+    def _update_global_action_button(self):
+        if not hasattr(self, "global_action_button"):
+            return
+        keys = self._active_action_keys()
+        enabled = bool(keys)
+        expanded = any(self._action_panels[key][3] for key in keys)
+        self.global_action_button.configure(
+            text="Действия ▾" if expanded else "Действия ▸",
+            state="normal" if enabled else "disabled",
+        )
+
+    def toggle_active_action_panel(self):
+        keys = self._active_action_keys()
+        if not keys:
+            return
+        new_state = not all(self._action_panels[key][3] for key in keys)
+        for key in keys:
+            panel, content, frame, expanded, pady = self._action_panels[key]
+            self._action_panels[key] = (panel, content, frame, new_state, pady)
+            self.db.set_meta(f"action_panel_{key}", "1" if new_state else "0")
+            self._apply_action_panel(key)
+        self._update_global_action_button()
 
     def _tab(self, title):
         frame = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(frame, text=title)
         return frame
 
-    def _tree(self, frame, columns, widths):
+    def _tree(self, frame, columns, widths, totals=False):
         container = ttk.Frame(frame)
         container.pack(fill="both", expand=True)
         tree = ModernTreeview(container, columns=[x[0] for x in columns], show="headings")
@@ -253,19 +451,37 @@ class App(tk.Tk):
             tree.column(key, width=width, anchor=anchor, stretch=True)
         yscroll = ttk.Scrollbar(container, orient="vertical", command=tree.yview)
         xscroll = ttk.Scrollbar(container, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        tree.configure(yscrollcommand=yscroll.set)
         tree.grid(row=0, column=0, sticky="nsew")
         yscroll.grid(row=0, column=1, sticky="ns")
-        xscroll.grid(row=1, column=0, sticky="ew")
         container.rowconfigure(0, weight=1)
         container.columnconfigure(0, weight=1)
+        if totals:
+            footer = ttk.Treeview(
+                container, columns=[x[0] for x in columns], show="", selectmode="none", height=1,
+            )
+            for (key, _), width in zip(columns, widths):
+                anchor = "e" if key in numeric_columns else "w"
+                footer.column(key, width=width, anchor=anchor, stretch=True)
+            footer.tag_configure("totals", background="#E8EEF6", foreground="#172B4D", font=("Segoe UI", 10, "bold"))
+            footer.grid(row=1, column=0, sticky="ew")
+            tree.attach_footer(footer)
+
+            def update_xscroll(first, last):
+                xscroll.set(first, last)
+                footer.xview("moveto", first)
+
+            tree.configure(xscrollcommand=update_xscroll)
+            xscroll.grid(row=2, column=0, sticky="ew")
+        else:
+            tree.configure(xscrollcommand=xscroll.set)
+            xscroll.grid(row=1, column=0, sticky="ew")
         tree.configure_layout(self.db, f"{frame.winfo_name()}:{len(frame.children)}:{columns[0][0]}")
         return tree
 
     def _summary_tab(self):
         frame = self._tab("Сводка")
-        tasks = ttk.Frame(frame)
-        tasks.pack(fill="x", pady=(0, 8))
+        tasks = self._action_panel(frame, "summary", pady=(0, 4))
         self.task_vars = {}
         for key, label, target in (
             ("unreviewed", "Платежи к проверке", 2), ("reviews", "Сверка", 3),
@@ -279,22 +495,19 @@ class App(tk.Tk):
         self.task_vars["suggestion"] = tk.StringVar(value="Исправление")
         ttk.Button(tasks, textvariable=self.task_vars["suggestion"], command=self.open_search_suggestion).pack(side="left", padx=4)
         self.summary_totals_var = tk.StringVar()
-        ttk.Label(frame, textvariable=self.summary_totals_var, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=4)
+
         self.summary_tree = self._tree(
             frame,
             [("name", "Объект"), ("count", "Броней"), ("nights", "Ночей"),
              ("gross", "С комиссией"), ("commission", "Комиссия"), ("net", "Без комиссии"),
              ("expenses", "Расходы"), ("profit", "Прибыль")],
-            [240, 65, 65, 115, 105, 115, 110, 115],
+            [240, 65, 65, 115, 105, 115, 110, 115], totals=True,
         )
-        ttk.Button(frame, text="Выгрузить общую сводку в Excel", command=self.export_summary).pack(anchor="e", pady=6)
+        ttk.Button(tasks, text="Выгрузить общую сводку в Excel", command=self.export_summary).pack(side="left", padx=(6, 0))
 
     def _bookings_tab(self):
         frame = self._tab("Брони")
-        ttk.Label(frame, text="Суммы распределяются по ночам выбранного периода. Двойной клик — редактировать бронь локально.",
-                  foreground="#475569").pack(anchor="w", pady=(0, 5))
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        buttons = self._action_panel(frame, "bookings")
         ttk.Button(buttons, text="Изменить", command=self.edit_booking).pack(side="left")
         ttk.Button(buttons, text="Удалить / вернуть выбранные", command=self.toggle_bookings_deleted).pack(side="left", padx=6)
         ttk.Button(buttons, text="Прочитано", command=lambda: self.mark_selected_read(self.bookings_tree, "booking")).pack(side="left", padx=6)
@@ -308,6 +521,7 @@ class App(tk.Tk):
              ("financial_status", "Состояние"), ("debt", "Долг"), ("overpayment", "Переплата"),
              ("deposit", "Залог"), ("responsible", "Ответственный")],
             [90, 85, 85, 170, 150, 105, 55, 90, 90, 95, 95, 95, 85, 135, 125, 90, 95, 85, 140],
+            totals=True,
         )
         self.bookings_tree.tag_configure("unread", background="#DBEAFE", foreground="#172B4D")
         self.bookings_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
@@ -319,8 +533,7 @@ class App(tk.Tk):
 
     def _payments_tab(self):
         frame = self._tab("Платежи")
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        buttons = self._action_panel(frame, "payments")
         ttk.Button(buttons, text="Изменить", command=self.edit_payment).pack(side="left")
         ttk.Button(buttons, text="Провести / снять отметку", command=self.toggle_payments).pack(side="left", padx=6)
         ttk.Button(buttons, text="Провести все видимые", command=self.review_all_visible).pack(side="left")
@@ -328,20 +541,15 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Изменить выбранные", command=self.edit_selected_payments).pack(side="left")
         ttk.Button(buttons, text="Прочитано", command=lambda: self.mark_selected_read(self.payments_tree, "payment")).pack(side="left", padx=6)
         ttk.Label(buttons, text="Чистый доход = по сайту − комиссия").pack(side="left", padx=12)
-        legend = ttk.Frame(frame)
-        legend.pack(fill="x", pady=(2, 6))
-        tk.Label(legend, text="Новые / не проверенные", bg="#F4F7FB", fg="#172B4D", padx=8).pack(side="left")
-        tk.Label(legend, text="Проведено", bg="#DCFCE7", fg="#172B4D", padx=8).pack(side="left", padx=12)
-        tk.Label(legend, text="Требуют внимания", bg="#FEF3C7", fg="#172B4D", padx=8).pack(side="left")
         self.payments_totals_var = tk.StringVar()
-        ttk.Label(legend, textvariable=self.payments_totals_var, font=("Segoe UI Semibold", 10)).pack(side="right")
+
         self.payments_tree = self._tree(
             frame,
             [("date", "Дата"), ("booking", "№ брони"), ("property", "Объект"), ("guest", "Гость"),
              ("invoice", "Счёт"), ("amount", "По сайту"), ("commission", "Комиссия"),
              ("net", "Чистый доход"), ("reviewed", "Проведено"), ("edited", "Изменён"),
              ("comment", "Комментарий")],
-            [140, 85, 160, 145, 105, 90, 90, 95, 70, 70, 180],
+            [140, 85, 160, 145, 105, 90, 90, 95, 70, 70, 180], totals=True,
         )
         self.payments_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
         self.payments_tree.tag_configure("unread", background="#DBEAFE", foreground="#172B4D")
@@ -350,8 +558,8 @@ class App(tk.Tk):
         self.payments_tree.tag_configure("attention", background="#FEF3C7", foreground="#172B4D")
         self.payments_tree.configure(selectmode="extended")
         self.payments_tree.bind("<Double-1>", lambda event: self.edit_payment())
-        self.payments_tree.bind("<Motion>", self.show_payment_tooltip)
-        self.payments_tree.bind("<Leave>", lambda event: self.hide_tooltip())
+        self.payments_tree.bind("<Motion>", self.show_payment_tooltip, add="+")
+        self.payments_tree.bind("<Leave>", lambda event: self.hide_tooltip(), add="+")
         self.payments_tree.bind("<<TreeviewSelect>>", lambda event: self.mark_selected_read(self.payments_tree, "payment"))
 
     def _reviews_tab(self):
@@ -362,8 +570,7 @@ class App(tk.Tk):
         self.control_center_notebook.add(frame, text="Требует сверки")
         self.reviews_frame = frame
         self.review_tab_index = 0
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        buttons = self._action_panel(frame, "reviews")
         ttk.Button(buttons, text="Принять данные сайта", command=lambda: self.resolve_review(True)).pack(side="left")
         ttk.Button(buttons, text="Оставить локальные", command=lambda: self.resolve_review(False)).pack(side="left", padx=5)
         ttk.Button(buttons, text="Открыть корректировку", command=self.edit_review_booking).pack(side="left")
@@ -373,7 +580,7 @@ class App(tk.Tk):
             [("id", "№ брони"), ("property", "Объект"), ("dates", "Даты"),
              ("payments", "Платежи итого"), ("site", "Сайт: сумма / комиссия"),
              ("local", "Локально: сумма / комиссия"), ("changes", "Причина сверки")],
-            [90, 170, 165, 120, 180, 190, 300],
+            [90, 170, 165, 120, 180, 190, 300], totals=True,
         )
         self.reviews_tree.bind("<<TreeviewSelect>>", lambda event: self.load_review_editor())
         editor = ttk.LabelFrame(frame, text="Локальная корректировка выбранной брони", padding=10)
@@ -403,8 +610,7 @@ class App(tk.Tk):
 
     def _expenses_tab(self):
         frame = self._tab("Расходы")
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        buttons = self._action_panel(frame, "expenses")
         ttk.Button(buttons, text="Добавить", command=self.add_expense).pack(side="left")
         ttk.Button(buttons, text="Изменить", command=self.edit_expense).pack(side="left", padx=5)
         ttk.Button(buttons, text="Удалить / вернуть", command=self.toggle_expense_deleted).pack(side="left")
@@ -415,7 +621,7 @@ class App(tk.Tk):
             frame,
             [("id", "ID"), ("date", "Дата"), ("property", "Объект"), ("category", "Категория"),
              ("amount", "Сумма"), ("comment", "Комментарий"), ("source", "Источник")],
-            [55, 90, 180, 180, 100, 300, 180],
+            [55, 90, 180, 180, 100, 300, 180], totals=True,
         )
         self.expenses_tree.tag_configure("local_deleted", font=tkfont.Font(self, family="Segoe UI", size=10, overstrike=True))
 
@@ -425,8 +631,7 @@ class App(tk.Tk):
         ttk.Label(frame, textvariable=self.owner_info_var, font=("Segoe UI", 11, "bold"), wraplength=1100).pack(anchor="w", pady=8)
         self.owner_detail_var = tk.StringVar()
         ttk.Label(frame, textvariable=self.owner_detail_var, justify="left", wraplength=1100).pack(anchor="w", pady=4)
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=10)
+        buttons = self._action_panel(frame, "owner_report", pady=4)
         ttk.Button(buttons, text="Сформировать Excel", command=self.export_owner).pack(side="left")
         ttk.Button(buttons, text="Предпросмотр", command=self.preview_owner).pack(side="left", padx=6)
         ttk.Button(buttons, text="Зафиксировать версию", command=self.close_owner_period).pack(side="left")
@@ -435,19 +640,19 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Проценты и реквизиты", command=self.edit_property).pack(side="left", padx=6)
         ttk.Button(buttons, text="Назначить объекты собственнику", command=self.assign_owner).pack(side="left")
         ttk.Button(buttons, text="Добавить корректировку", command=self.add_adjustment).pack(side="left", padx=6)
-        ttk.Label(frame, text="Корректировки после разделения прибыли (плюс — доплата собственнику, минус — удержание):",
-                  wraplength=1100).pack(anchor="w", pady=(12, 4))
+
         self.adjustments_tree = self._tree(
-            frame, [("id", "ID"), ("amount", "Сумма"), ("comment", "Комментарий")], [60, 120, 650]
+            frame,
+            [("id", "ID"), ("property", "Объект"), ("amount", "Сумма"), ("comment", "Комментарий")],
+            [60, 230, 120, 520], totals=True,
         )
         self.adjustments_tree.configure(height=7)
-        ttk.Button(frame, text="Удалить выбранную корректировку", command=self.delete_adjustment).pack(anchor="w", pady=5)
+        ttk.Button(buttons, text="Удалить выбранную корректировку", command=self.delete_adjustment).pack(side="left", padx=6)
         self._report_batch_tab(frame)
 
     def _bank_tab(self):
         frame = self._tab("Банк")
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        buttons = self._action_panel(frame, "bank")
         ttk.Button(buttons, text="Импорт CSV / Excel", style="Accent.TButton",
                    command=self.import_bank).pack(side="left")
         ttk.Button(buttons, text="Повторить сопоставление", command=self.rematch_bank).pack(side="left", padx=6)
@@ -455,7 +660,7 @@ class App(tk.Tk):
             frame,
             [("id", "ID"), ("date", "Дата"), ("amount", "Сумма"), ("counterparty", "Контрагент"),
              ("purpose", "Назначение"), ("booking", "Бронь"), ("status", "Статус"), ("details", "Сопоставление")],
-            [50, 90, 100, 170, 300, 90, 110, 300],
+            [50, 90, 100, 170, 300, 90, 110, 300], totals=True,
         )
 
     def _control_tab(self, parent=None):
@@ -464,8 +669,8 @@ class App(tk.Tk):
             parent.add(frame, text="Проверки")
         else:
             frame = self._tab("Контроль")
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        self.anomalies_frame = frame
+        buttons = self._action_panel(frame, "control")
         ttk.Button(buttons, text="Обновить", command=self.refresh_all).pack(side="left")
         ttk.Button(buttons, text="Перейти к броне", style="Accent.TButton",
                    command=lambda: self.open_anomaly_target(1)).pack(side="left", padx=6)
@@ -510,8 +715,7 @@ class App(tk.Tk):
         if parent:
             ttk.Label(frame, text="Все собственники — пакетная обработка",
                       font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(12, 0))
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=5)
+        buttons = self._action_panel(frame, "batch", pady=4)
         ttk.Button(buttons, text="Сформировать все", style="Accent.TButton",
                    command=self.generate_report_batch).pack(side="left")
         ttk.Button(buttons, text="Зафиксировать выбранные", command=self.fix_report_batch).pack(side="left", padx=6)
@@ -522,15 +726,14 @@ class App(tk.Tk):
             [("owner", "Собственник"), ("objects", "Объектов"), ("income", "Доход"),
              ("owner_total", "Собственнику"), ("contact", "Контакт"), ("status", "Статус"),
              ("issues", "Проблем"), ("closure", "Версия"), ("delivery", "Отправка")],
-            [200, 70, 110, 115, 220, 135, 75, 70, 100],
+            [200, 70, 110, 115, 220, 135, 75, 70, 100], totals=True,
         )
         self.batch_tree.configure(selectmode="extended", height=8)
         self.batch_tree.bind("<Double-1>", lambda event: self.preview_batch_owner())
 
     def _owners_tab(self):
         frame = self._tab("Собственники")
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=4)
+        buttons = self._action_panel(frame, "owners")
         ttk.Button(buttons, text="Добавить собственника", style="Accent.TButton",
                    command=self.add_owner).pack(side="left")
         ttk.Button(buttons, text="Изменить контакты", command=self.edit_owner).pack(side="left", padx=6)
@@ -548,15 +751,20 @@ class App(tk.Tk):
 
     def _refresh_bank(self):
         self.bank_tree.delete(*self.bank_tree.get_children())
+        visible_amounts = []
         labels = {"matched": "Сопоставлено", "unmatched": "Не найдено", "ambiguous": "Неоднозначно"}
         for item in list_bank_transactions(self.db):
             if not self._matches(item):
                 continue
+            visible_amounts.append(item["amount"])
             self.bank_tree.insert("", "end", iid=str(item["id"]), values=(
                 item["id"], item["transaction_date"], fmt_money(item["amount"]), item["counterparty"],
                 item["purpose"], item["booking_id"] or "—", labels.get(item["match_status"], item["match_status"]),
                 item["match_details"],
             ))
+        self.bank_tree.set_totals(
+            {"amount": fmt_money(sum(visible_amounts))}, label=f"Итого ({len(visible_amounts)})"
+        )
 
     def _refresh_control(self, start, end):
         self.control_tree.delete(*self.control_tree.get_children())
@@ -725,6 +933,10 @@ class App(tk.Tk):
                 row["closure"]["version"] if row["closure"] else "—",
                 latest_deliveries.get(owner["id"], "—"),
             ))
+        self.batch_tree.set_totals({
+            "income": fmt_money(sum(row["data"]["income"] for row in self.batch_rows)),
+            "owner_total": fmt_money(sum(row["data"]["owner_total"] for row in self.batch_rows)),
+        }, label=f"Итого ({len(self.batch_rows)})")
 
     def selected_batch_rows(self):
         selected = self.batch_tree.selection()
@@ -851,6 +1063,19 @@ class App(tk.Tk):
             raise ValueError("Выберите конкретный объект в верхнем поле")
         return prop
 
+    def _schedule_dynamic_search(self):
+        if self._search_debounce_job is not None:
+            self.after_cancel(self._search_debounce_job)
+        delay = 60 if not self.search_var.get().strip() else 350
+        self._search_debounce_job = self.after(delay, self._apply_dynamic_search)
+
+    def _apply_dynamic_search(self):
+        self._search_debounce_job = None
+        current = self.search_var.get()
+        if current == self._last_applied_search:
+            return
+        self.refresh_all()
+
     def _matches(self, item):
         query = self.search_var.get().strip().casefold()
         return not query or query in json.dumps(item, ensure_ascii=False, default=str).casefold()
@@ -928,6 +1153,7 @@ class App(tk.Tk):
         except ValueError as exc:
             messagebox.showerror("Период", str(exc))
             return
+        self._last_applied_search = self.search_var.get()
         property_id = self.selected_property_id()
         owner_name = self.selected_owner()
         self.current_anomalies = collect_anomalies(self.db, start, end)
@@ -982,10 +1208,18 @@ class App(tk.Tk):
             f"Итого: доход без комиссии {fmt_money(totals['net'])} ₽; "
             f"расходы {fmt_money(totals['expenses'])} ₽; прибыль {fmt_money(totals['profit'])} ₽"
         )
+        self.summary_tree.set_totals({
+            "count": sum(item["bookings_count"] for item in rows),
+            "nights": sum(item["nights"] for item in rows),
+            "gross": fmt_money(totals["gross"]), "commission": fmt_money(totals["commission"]),
+            "net": fmt_money(totals["net"]), "expenses": fmt_money(totals["expenses"]),
+            "profit": fmt_money(totals["profit"]),
+        }, label=f"Итого ({len(rows)})")
 
     def _refresh_bookings(self, start, end, property_id, owner_name):
         self.bookings_tree.delete(*self.bookings_tree.get_children())
         payment_groups = self.db.payments_by_booking()
+        totals_rows = []
         for item in self.db.list_bookings(property_id=property_id, start=start, end=end, owner_name=owner_name,
                                           include_local_deleted=True):
             if not self._matches(item):
@@ -993,6 +1227,7 @@ class App(tk.Tk):
             payments = payment_groups.get(item["id"], [])
             advance = self.db.advance_info(item["id"], payments, item)
             state = financial_state(self.db, item["id"], payments, advance, item)
+            totals_rows.append((item, advance, state))
             if advance["expected"]:
                 advance_values = (
                     fmt_money(advance["expected"]), fmt_money(advance["received"]),
@@ -1015,6 +1250,20 @@ class App(tk.Tk):
                     fmt_money(state["overpayment"]), fmt_money(state["deposit"]), item["responsible"],
                 ),
             )
+        active = [entry for entry in totals_rows if not entry[0]["local_deleted"]]
+        advance_items = [entry for entry in active if entry[1]["expected"]]
+        self.bookings_tree.set_totals({
+            "nights": sum(entry[0]["effective_nights"] for entry in active),
+            "gross": fmt_money(sum(entry[0]["gross_amount"] for entry in active)),
+            "commission": fmt_money(sum(entry[0]["platform_commission"] for entry in active)),
+            "net": fmt_money(sum(entry[0]["net_amount"] for entry in active)),
+            "advance_expected": fmt_money(sum(entry[1]["expected"] for entry in advance_items)),
+            "advance_received": fmt_money(sum(entry[1]["received"] for entry in advance_items)),
+            "advance_difference": fmt_money(sum(entry[1]["difference"] for entry in advance_items)),
+            "debt": fmt_money(sum(entry[2]["debt"] for entry in active)),
+            "overpayment": fmt_money(sum(entry[2]["overpayment"] for entry in active)),
+            "deposit": fmt_money(sum(entry[0]["deposit_amount"] for entry in active)),
+        }, label=f"Итого ({len(active)})")
 
     def _refresh_payments(self, start, end, property_id, owner_name):
         self.payments_tree.delete(*self.payments_tree.get_children())
@@ -1038,6 +1287,11 @@ class App(tk.Tk):
             f"Комиссия: {fmt_money(sum(x['commission_amount'] for x in active_rows))} ₽  ·  "
             f"Чистый доход: {fmt_money(sum(x['net_amount'] for x in active_rows))} ₽"
         )
+        self.payments_tree.set_totals({
+            "amount": fmt_money(sum(x["amount"] for x in active_rows)),
+            "commission": fmt_money(sum(x["commission_amount"] for x in active_rows)),
+            "net": fmt_money(sum(x["net_amount"] for x in active_rows)),
+        }, label=f"Итого ({len(active_rows)})")
 
     def load_review_editor(self):
         selected = self.reviews_tree.selection()
@@ -1080,6 +1334,7 @@ class App(tk.Tk):
     def _refresh_reviews(self, start, end):
         self.reviews_tree.delete(*self.reviews_tree.get_children())
         rows = self.db.list_booking_reviews(start=start, end=end)
+        visible_rows = []
         labels = {
             "checkin": "заезд", "checkout": "выезд", "nights": "сутки",
             "gross_amount": "стоимость", "additional_amount": "допуслуги",
@@ -1088,6 +1343,7 @@ class App(tk.Tk):
         for item in rows:
             if not self._matches(item):
                 continue
+            visible_rows.append(item)
             try:
                 details = json.loads(item["change_details"] or "{}")
             except ValueError:
@@ -1112,6 +1368,14 @@ class App(tk.Tk):
                 "; ".join(changes),
             ))
         self.control_center_notebook.tab(self.review_tab_index, text=f"Требует сверки ({len(rows)})")
+        self.reviews_tree.set_totals({
+            "payments": fmt_money(sum(
+                payment["amount"] for item in visible_rows for payment in self.db.list_payments()
+                if payment["booking_id"] == item["id"]
+            )),
+            "site": f"{fmt_money(sum(x['site_gross_amount'] for x in visible_rows))} / {fmt_money(sum(x['site_platform_commission'] for x in visible_rows))}",
+            "local": f"{fmt_money(sum(x['gross_amount'] for x in visible_rows))} / {fmt_money(sum(x['platform_commission'] for x in visible_rows))}",
+        }, label=f"Итого ({len(visible_rows)})")
 
     def _selected_review_booking(self):
         selected = self.reviews_tree.selection()
@@ -1164,43 +1428,71 @@ class App(tk.Tk):
 
     def _refresh_expenses(self, start, end, property_id, owner_name):
         self.expenses_tree.delete(*self.expenses_tree.get_children())
+        visible_amounts = []
         for item in self.db.list_expenses(property_id=property_id, start=start, end=end, owner_name=owner_name,
                                           include_local_deleted=True):
             if not self._matches(item):
                 continue
+            if not item["local_deleted"]:
+                visible_amounts.append(item["amount"])
             self.expenses_tree.insert("", "end", iid=str(item["id"]),
                                       tags=("local_deleted",) if item["local_deleted"] else (), values=(
                 item["id"], item["expense_date"], item["property_name"], item["category"],
                 fmt_money(item["amount"]), item["comment"], item["source"],
             ))
+        self.expenses_tree.set_totals(
+            {"amount": fmt_money(sum(visible_amounts))}, label=f"Итого ({len(visible_amounts)})"
+        )
 
     def _refresh_owner(self, start, end, property_id, owner_name):
         self.adjustments_tree.delete(*self.adjustments_tree.get_children())
+        self.adjustments_tree.set_totals({"amount": fmt_money(0)}, label="Итого (0)")
+        prop_names = {p["id"]: p["name"] for p in self.db.list_properties(active_only=False)}
         if not property_id and not owner_name:
-            self.owner_info_var.set("Выберите собственника или конкретный объект")
-            self.owner_detail_var.set("")
-            return
-        if property_id:
-            data = self.db.report_data(property_id, start=start, end=end)
-            prop = data["property"]
-            self.owner_info_var.set(
-                f"{prop['name']} — {start} … {end}; управление {prop['manager_percent']:g}%, "
-                f"собственнику {prop['owner_percent']:g}%"
+            with self.db.connect() as conn:
+                adjustments = [dict(row) for row in conn.execute(
+                    """SELECT a.*, p.name AS property_name FROM adjustments a
+                       JOIN properties p ON p.id = a.property_id
+                       WHERE a.month BETWEEN ? AND ? ORDER BY a.month, a.id""",
+                    (start[:7], end[:7]),
+                )]
+            adjustments = [item for item in adjustments if self._matches(item)]
+            total_adjustments = money(sum(item["amount"] for item in adjustments))
+            self.owner_info_var.set(f"Все корректировки — {start} … {end}")
+            self.owner_detail_var.set(
+                f"Записей: {len(adjustments)}; сумма корректировок: {fmt_money(total_adjustments)} ₽"
             )
         else:
-            data = self.db.owner_report_data(owner_name, start=start, end=end)
-            self.owner_info_var.set(
-                f"{owner_name} — объектов: {len(data['properties'])}; период: {start} … {end}"
+            if property_id:
+                data = self.db.report_data(property_id, start=start, end=end)
+                prop = data["property"]
+                self.owner_info_var.set(
+                    f"{prop['name']} — {start} … {end}; управление {prop['manager_percent']:g}%, "
+                    f"собственнику {prop['owner_percent']:g}%"
+                )
+            else:
+                data = self.db.owner_report_data(owner_name, start=start, end=end)
+                self.owner_info_var.set(
+                    f"{owner_name} — объектов: {len(data['properties'])}; период: {start} … {end}"
+                )
+            self.owner_detail_var.set(
+                f"Ночей: {data['nights']}; доход без комиссии: {fmt_money(data['income'])} ₽; "
+                f"расходы: {fmt_money(data['expense_total'])} ₽; прибыль: {fmt_money(data['profit'])} ₽.\n"
+                f"Управление: {fmt_money(data['manager'])} ₽; собственнику после корректировок: "
+                f"{fmt_money(data['owner_total'])} ₽."
             )
-        self.owner_detail_var.set(
-            f"Ночей: {data['nights']}; доход без комиссии: {fmt_money(data['income'])} ₽; "
-            f"расходы: {fmt_money(data['expense_total'])} ₽; прибыль: {fmt_money(data['profit'])} ₽.\n"
-            f"Управление: {fmt_money(data['manager'])} ₽; собственнику после корректировок: "
-            f"{fmt_money(data['owner_total'])} ₽."
+            adjustments = [
+                dict(item, property_name=prop_names.get(item["property_id"], ""))
+                for item in data["adjustments"] if self._matches(item)
+            ]
+        for item in adjustments:
+            self.adjustments_tree.insert("", "end", iid=str(item["id"]), values=(
+                item["id"], item["property_name"], fmt_money(item["amount"]), item["comment"],
+            ))
+        self.adjustments_tree.set_totals(
+            {"amount": fmt_money(sum(item["amount"] for item in adjustments))},
+            label=f"Итого ({len(adjustments)})",
         )
-        for item in data["adjustments"]:
-            self.adjustments_tree.insert("", "end", iid=str(item["id"]),
-                                         values=(item["id"], fmt_money(item["amount"]), item["comment"]))
 
     def background_watch(self):
         if self.db.get_meta("background_watch_enabled", "1") != "1":
@@ -1716,9 +2008,199 @@ class App(tk.Tk):
 
 
 class ModernTreeview(ttk.Treeview):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._hover_row = None
+        self._row_menu_provider = None
+        self._context_row = None
+        self._context_column = None
+        self.tag_configure("hover", background="#E8F0FE", foreground="#172B4D")
+        self.tag_configure("selection_override", background="#1E3A8A", foreground="#FFFFFF")
+        self.bind("<Motion>", self._on_hover_motion, add="+")
+        self.bind("<Leave>", self._on_hover_leave, add="+")
+        self.bind("<<TreeviewSelect>>", self._on_select_style, add="+")
+        self.bind("<Button-3>", self._on_right_click)
+        self.bind("<F2>", self._run_primary_action)
+        self.bind("<Control-c>", self.copy_selected_rows)
+        self.bind("<Escape>", self._clear_selection)
+
     def insert(self, parent, index, **kwargs):
         kwargs.setdefault("tags", ("even",) if len(self.get_children(parent)) % 2 else ())
         return super().insert(parent, index, **kwargs)
+
+    def set_row_menu(self, provider):
+        self._row_menu_provider = provider
+
+    def attach_footer(self, footer):
+        self._footer = footer
+        self._sync_footer_layout()
+
+    def _sync_footer_layout(self):
+        if not hasattr(self, "_footer"):
+            return
+        footer = self._footer
+        footer.configure(displaycolumns=self._display_columns())
+        for column in self["columns"]:
+            footer.column(
+                column, width=self.column(column, "width"),
+                anchor=self.column(column, "anchor"), stretch=self.column(column, "stretch"),
+            )
+
+    def set_totals(self, values, label="Итого"):
+        if not hasattr(self, "_footer"):
+            return
+        footer = self._footer
+        row_values = {column: "" for column in self["columns"]}
+        first_column = list(self["columns"])[0]
+        row_values[first_column] = label
+        row_values.update(values)
+        self._sync_footer_layout()
+        children = footer.get_children()
+        if children:
+            footer.item(children[0], values=[row_values[column] for column in self["columns"]])
+        else:
+            footer.insert("", "end", iid="totals", values=[row_values[column] for column in self["columns"]], tags=("totals",))
+
+    def _on_hover_motion(self, event):
+        row = self.identify_row(event.y) if self.identify_region(event.x, event.y) != "heading" else ""
+        if row == self._hover_row:
+            return
+        self._remove_hover_tag(self._hover_row)
+        self._hover_row = row or None
+        if self._hover_row:
+            self._add_hover_tag(self._hover_row)
+
+    def _on_hover_leave(self, event=None):
+        self._remove_hover_tag(self._hover_row)
+        self._hover_row = None
+
+    def _add_hover_tag(self, row):
+        if not row or not self.exists(row) or row in self.selection():
+            return
+        tags = [tag for tag in self.item(row, "tags") if tag != "hover"]
+        position = 1 if tags and tags[0] == "selection_override" else 0
+        tags.insert(position, "hover")
+        self.item(row, tags=tags)
+
+    def _remove_hover_tag(self, row):
+        if not row or not self.exists(row):
+            return
+        tags = [tag for tag in self.item(row, "tags") if tag != "hover"]
+        self.item(row, tags=tags)
+
+    def _on_select_style(self, event=None):
+        selected = set(self.selection())
+        for row in self.get_children(""):
+            tags = [tag for tag in self.item(row, "tags") if tag != "selection_override"]
+            if row in selected:
+                tags.insert(0, "selection_override")
+            self.item(row, tags=tags)
+        if self._hover_row and self._hover_row not in selected:
+            self._add_hover_tag(self._hover_row)
+
+    def _clear_selection(self, event=None):
+        self.selection_remove(self.selection())
+        return "break"
+
+    def _provider_entries(self):
+        if not self._row_menu_provider:
+            return []
+        entries = self._row_menu_provider()
+        return list(entries or [])
+
+    def _run_primary_action(self, event=None):
+        for entry in self._provider_entries():
+            if entry and entry[0] != "-" and entry[1]:
+                entry[1]()
+                break
+        return "break"
+
+    def _display_columns(self):
+        value = self["displaycolumns"]
+        columns = list(value or ()) if not isinstance(value, str) else list(self.tk.splitlist(value))
+        if not columns or columns == ["#all"]:
+            return list(self["columns"])
+        return columns
+
+    def copy_selected_rows(self, event=None):
+        rows = list(self.selection()) or ([self._context_row] if self._context_row else [])
+        if not rows:
+            return "break"
+        columns = self._display_columns()
+        lines = ["\t".join(str(self.set(row, column) or "") for column in columns) for row in rows]
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(lines))
+        return "break"
+
+    def _copy_cell_value(self):
+        row = self._context_row
+        column = self._context_column
+        if row and column and self.exists(row):
+            self.clipboard_clear()
+            self.clipboard_append(str(self.set(row, column) or ""))
+
+    def _copy_row_value(self):
+        self.copy_selected_rows()
+
+    def _on_right_click(self, event):
+        if self.identify_region(event.x, event.y) == "heading":
+            return self.show_heading_menu(event)
+        row = self.identify_row(event.y)
+        if row:
+            if row not in self.selection():
+                self.selection_set(row)
+            self.focus(row)
+        self._context_row = row or (self.selection()[0] if self.selection() else None)
+        column_id = self.identify_column(event.x)
+        column_index = int(column_id.lstrip("#")) - 1 if column_id else -1
+        columns = self._display_columns()
+        self._context_column = (
+            columns[column_index] if 0 <= column_index < len(columns) else (columns[0] if columns else None)
+        )
+
+        menu = StyledMenu(self)
+        first_action = True
+        for entry in self._provider_entries():
+            if not entry:
+                continue
+            label = entry[0]
+            if label in (None, "-"):
+                menu.add_separator()
+                continue
+            command = entry[1]
+            if not command:
+                continue
+            accelerator = entry[2] if len(entry) > 2 else None
+            if first_action and not accelerator:
+                accelerator = "F2"
+            menu.add_command(label=label, command=command, accelerator=accelerator)
+            first_action = False
+        if menu.index("end") is not None:
+            menu.add_separator()
+
+        if self._context_row:
+            menu.add_command(label="Копировать значение ячейки", command=self._copy_cell_value)
+            menu.add_command(label="Копировать строку", command=self._copy_row_value, accelerator="Ctrl+C")
+        if self.selection():
+            menu.add_command(label="Снять выделение", command=self._clear_selection, accelerator="Esc")
+        if menu.index("end") is not None:
+            menu.add_separator()
+        column_menu = StyledMenu(menu)
+        self._fill_columns_menu(column_menu, self._context_column)
+        menu.add_cascade(label="Столбцы", menu=column_menu)
+
+        menu.update_idletasks()
+        width, height = menu.winfo_reqwidth(), menu.winfo_reqheight()
+        x = min(event.x_root, self.winfo_screenwidth() - width - 8)
+        y = min(event.y_root, self.winfo_screenheight() - height - 8)
+        menu.tk_popup(max(0, x), max(0, y))
+
+    def _fill_columns_menu(self, menu, column):
+        if column:
+            menu.add_command(label="Скрыть этот столбец", command=lambda: self.hide_column(column))
+            menu.add_command(label="Переместить влево", command=lambda: self.move_column(column, -1))
+            menu.add_command(label="Переместить вправо", command=lambda: self.move_column(column, 1))
+        menu.add_command(label="Показать все столбцы", command=self.reset_columns)
 
     @staticmethod
     def _sort_value(value):
@@ -1766,7 +2248,6 @@ class ModernTreeview(ttk.Treeview):
         self.layout_db = db
         self.tree_id = tree_id
         self.load_layout()
-        self.bind("<Button-3>", self.show_heading_menu)
 
     def load_layout(self):
         with self.layout_db.connect() as conn:
@@ -1786,7 +2267,7 @@ class ModernTreeview(ttk.Treeview):
     def save_layout(self):
         if not hasattr(self, "layout_db"):
             return
-        columns = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        columns = self._display_columns()
         widths = {column: self.column(column, "width") for column in self["columns"]}
         with self.layout_db.connect() as conn:
             conn.execute(
@@ -1800,37 +2281,37 @@ class ModernTreeview(ttk.Treeview):
         if self.identify_region(event.x, event.y) != "heading":
             return
         column_index = int(self.identify_column(event.x).lstrip("#")) - 1
-        displayed = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        displayed = self._display_columns()
         if column_index < 0 or column_index >= len(displayed):
             return
         column = displayed[column_index]
-        menu = tk.Menu(self, tearoff=False)
-        menu.add_command(label="Скрыть столбец", command=lambda: self.hide_column(column))
-        menu.add_command(label="Переместить влево", command=lambda: self.move_column(column, -1))
-        menu.add_command(label="Переместить вправо", command=lambda: self.move_column(column, 1))
-        menu.add_separator()
-        menu.add_command(label="Показать все столбцы", command=self.reset_columns)
+        menu = StyledMenu(self)
+        self._fill_columns_menu(menu, column)
+        menu.update_idletasks()
         menu.tk_popup(event.x_root, event.y_root)
 
     def hide_column(self, column):
-        displayed = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        displayed = self._display_columns()
         if len(displayed) > 1 and column in displayed:
             displayed.remove(column)
             self.configure(displaycolumns=displayed)
             self.save_layout()
+            self._sync_footer_layout()
 
     def move_column(self, column, offset):
-        displayed = list(self["displaycolumns"]) if self["displaycolumns"] else list(self["columns"])
+        displayed = self._display_columns()
         index = displayed.index(column)
         target = index + offset
         if 0 <= target < len(displayed):
             displayed[index], displayed[target] = displayed[target], displayed[index]
             self.configure(displaycolumns=displayed)
             self.save_layout()
+            self._sync_footer_layout()
 
     def reset_columns(self):
         self.configure(displaycolumns=list(self["columns"]))
         self.save_layout()
+        self._sync_footer_layout()
 
 
 class DateEntry(ttk.Frame):

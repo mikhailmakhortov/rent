@@ -1,5 +1,141 @@
 import tkinter as tk
 from tkinter import ttk
+from types import SimpleNamespace
+
+
+class StyledMenu(tk.Menu):
+    def __init__(self, parent, **kwargs):
+        kwargs.setdefault("tearoff", False)
+        super().__init__(
+            parent, bg="#FFFFFF", fg="#172B4D", activebackground="#1E3A8A",
+            activeforeground="#FFFFFF", relief="flat", borderwidth=1,
+            font=("Segoe UI", 10), **kwargs,
+        )
+
+
+def _has_selection(widget):
+    if isinstance(widget, tk.Text):
+        return bool(widget.tag_ranges("sel"))
+    return bool(widget.selection_present())
+
+
+def _selected_text(widget):
+    try:
+        if isinstance(widget, tk.Text):
+            return widget.get("sel.first", "sel.last")
+        return widget.get()[widget.index("sel.first"):widget.index("sel.last")]
+    except (tk.TclError, ValueError):
+        return ""
+
+
+def _widget_text(widget):
+    try:
+        if isinstance(widget, tk.Text):
+            return widget.get("1.0", "end-1c")
+        return widget.get()
+    except tk.TclError:
+        return ""
+
+
+def _is_readonly(widget):
+    try:
+        return str(widget.cget("state")) in ("disabled", "readonly")
+    except tk.TclError:
+        return True
+
+
+def _copy_widget(widget, all_if_empty=False):
+    text = _selected_text(widget) if _has_selection(widget) else ""
+    if not text and all_if_empty:
+        text = _widget_text(widget)
+    if text:
+        widget.clipboard_clear()
+        widget.clipboard_append(text)
+
+
+def _cut_widget(widget):
+    if _is_readonly(widget) or not _has_selection(widget):
+        return
+    _copy_widget(widget)
+    widget.event_generate("<<Cut>>")
+
+
+def _paste_widget(widget):
+    if _is_readonly(widget):
+        return
+    try:
+        text = widget.clipboard_get()
+    except tk.TclError:
+        return
+    widget.event_generate("<<Paste>>")
+
+
+def _select_all_widget(widget):
+    if isinstance(widget, tk.Text):
+        widget.tag_add("sel", "1.0", "end-1c")
+    else:
+        widget.selection_range(0, tk.END)
+        widget.icursor(tk.END)
+    return "break"
+
+
+def _editing_shortcut(event):
+    keysym = (event.keysym or "").lower()
+    action = {
+        "c": "copy", "с": "copy",
+        "x": "cut", "ч": "cut",
+        "v": "paste", "м": "paste",
+        "a": "all", "ф": "all",
+    }.get(keysym)
+    if action == "copy":
+        _copy_widget(event.widget, all_if_empty=True)
+        return "break"
+    if action == "cut":
+        _cut_widget(event.widget)
+        return "break"
+    if action == "paste":
+        _paste_widget(event.widget)
+        return "break"
+    if action == "all":
+        return _select_all_widget(event.widget)
+    return None
+
+
+def _editing_menu(event):
+    widget = event.widget
+    menu = StyledMenu(widget)
+    readonly = _is_readonly(widget)
+    has_selection = _has_selection(widget)
+    menu.add_command(
+        label="Вырезать", accelerator="Ctrl+X",
+        command=lambda: _cut_widget(widget), state="normal" if has_selection and not readonly else "disabled",
+    )
+    menu.add_command(
+        label="Копировать", accelerator="Ctrl+C",
+        command=lambda: _copy_widget(widget, all_if_empty=True),
+    )
+    try:
+        can_paste = bool(widget.clipboard_get()) and not readonly
+    except tk.TclError:
+        can_paste = False
+    menu.add_command(
+        label="Вставить", accelerator="Ctrl+V",
+        command=lambda: _paste_widget(widget), state="normal" if can_paste else "disabled",
+    )
+    menu.add_command(
+        label="Удалить", command=lambda: widget.event_generate("<<Clear>>"),
+        state="normal" if has_selection and not readonly else "disabled",
+    )
+    menu.add_separator()
+    menu.add_command(label="Выделить всё", accelerator="Ctrl+A", command=lambda: _select_all_widget(widget))
+    menu.tk_popup(event.x_root, event.y_root)
+    return "break"
+
+
+def install_standard_editing(root):
+    for widget_class in ("Entry", "TEntry", "Text", "TCombobox"):
+        root.bind_class(widget_class, "<Control-KeyPress>", _editing_shortcut)
+        root.bind_class(widget_class, "<Button-3>", _editing_menu)
 
 
 class ModalWindow(tk.Toplevel):
@@ -12,6 +148,7 @@ class ModalWindow(tk.Toplevel):
             self.previous_grab.grab_release()
         self.grab_set()
         self.resizable(True, True)
+        install_standard_editing(self)
 
         host = ttk.Frame(self)
         host.pack(fill="both", expand=True)
