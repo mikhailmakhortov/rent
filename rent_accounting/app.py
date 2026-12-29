@@ -240,6 +240,7 @@ class App(tk.Tk):
         self.global_action_button.lift()
         self.notebook.bind("<<NotebookTabChanged>>", lambda event: self._update_global_action_button(), add="+")
         self.control_center_notebook.bind("<<NotebookTabChanged>>", lambda event: self._update_global_action_button(), add="+")
+        self.owner_report_notebook.bind("<<NotebookTabChanged>>", lambda event: self._update_global_action_button(), add="+")
         self._update_global_action_button()
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(16, 7),
                   foreground="#475569").pack(fill="x", side="bottom")
@@ -353,6 +354,7 @@ class App(tk.Tk):
         self.update_property_values()
         self.property_var.set(name)
         self.refresh_all()
+        self.owner_report_notebook.select(0)
         self._select_tab_by_title("Отчёты")
 
     def open_owner_reports(self):
@@ -363,6 +365,7 @@ class App(tk.Tk):
         self.update_property_values()
         self.property_var.set("Все объекты")
         self.refresh_all()
+        self.owner_report_notebook.select(0)
         self._select_tab_by_title("Отчёты")
 
     def _action_panel(self, frame, key, pady=4):
@@ -401,10 +404,11 @@ class App(tk.Tk):
     def _active_action_keys(self):
         selected = self.notebook.select()
         inner_selected = self.control_center_notebook.select()
+        owner_inner_selected = self.owner_report_notebook.select()
         return [
             key for key, (panel, content, frame, expanded, pady) in self._action_panels.items()
             if str(self._top_level_tab(frame)) == selected
-            and (str(frame) == selected or str(frame) == inner_selected)
+            and (str(frame) == selected or str(frame) == inner_selected or str(frame) == owner_inner_selected)
         ]
 
     def _update_global_action_button(self):
@@ -627,11 +631,18 @@ class App(tk.Tk):
 
     def _owner_tab(self):
         frame = self._tab("Отчёты")
+        self.owner_report_notebook = ttk.Notebook(frame)
+        self.owner_report_notebook.pack(fill="both", expand=True)
+        report_frame = ttk.Frame(self.owner_report_notebook, padding=6)
+        batch_frame = ttk.Frame(self.owner_report_notebook, padding=6)
+        self.owner_report_notebook.add(report_frame, text="Отчёт собственнику")
+        self.owner_report_notebook.add(batch_frame, text="Пакет отчётов")
+
         self.owner_info_var = tk.StringVar(value="Выберите объект и период")
-        ttk.Label(frame, textvariable=self.owner_info_var, font=("Segoe UI", 11, "bold"), wraplength=1100).pack(anchor="w", pady=8)
+        ttk.Label(report_frame, textvariable=self.owner_info_var, font=("Segoe UI", 11, "bold"), wraplength=900).pack(anchor="w", pady=(2, 6))
         self.owner_detail_var = tk.StringVar()
-        ttk.Label(frame, textvariable=self.owner_detail_var, justify="left", wraplength=1100).pack(anchor="w", pady=4)
-        buttons = self._action_panel(frame, "owner_report", pady=4)
+        ttk.Label(report_frame, textvariable=self.owner_detail_var, justify="left", wraplength=900).pack(anchor="w", pady=(0, 4))
+        buttons = self._action_panel(report_frame, "owner_report", pady=4)
         ttk.Button(buttons, text="Сформировать Excel", command=self.export_owner).pack(side="left")
         ttk.Button(buttons, text="Предпросмотр", command=self.preview_owner).pack(side="left", padx=6)
         ttk.Button(buttons, text="Зафиксировать версию", command=self.close_owner_period).pack(side="left")
@@ -642,13 +653,12 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Добавить корректировку", command=self.add_adjustment).pack(side="left", padx=6)
 
         self.adjustments_tree = self._tree(
-            frame,
+            report_frame,
             [("id", "ID"), ("property", "Объект"), ("amount", "Сумма"), ("comment", "Комментарий")],
             [60, 230, 120, 520], totals=True,
         )
-        self.adjustments_tree.configure(height=7)
         ttk.Button(buttons, text="Удалить выбранную корректировку", command=self.delete_adjustment).pack(side="left", padx=6)
-        self._report_batch_tab(frame)
+        self._report_batch_tab(batch_frame)
 
     def _bank_tab(self):
         frame = self._tab("Банк")
