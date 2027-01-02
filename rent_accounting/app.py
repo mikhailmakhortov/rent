@@ -66,22 +66,25 @@ def period_key(start, end):
     return f"{start}_{end}"
 
 
+def register_scheduled_sync_task(executable, home_root):
+    if os.name != "nt":
+        return False
+    action = f'"{executable}" --sync-home "{home_root}"'
+    result = subprocess.run(
+        [
+            "schtasks", "/Create", "/TN", "RentAccountingReadOnlySync", "/SC", "HOURLY",
+            "/MO", "6", "/ST", "09:17", "/TR", action, "/F",
+        ],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return result.returncode == 0
+
+
 def ensure_windows_scheduler():
     if not getattr(sys, "frozen", False) or os.name != "nt":
         return
-    query = subprocess.run(
-        ["schtasks", "/Query", "/TN", "RentAccountingReadOnlySync"],
-        capture_output=True,
-    )
-    if query.returncode == 0:
-        return
-    subprocess.run(
-        [
-            "schtasks", "/Create", "/TN", "RentAccountingReadOnlySync", "/SC", "HOURLY",
-            "/MO", "6", "/ST", "09:17", "/TR", f'"{sys.executable}" --sync', "/F",
-        ],
-        capture_output=True,
-    )
+    register_scheduled_sync_task(sys.executable, ROOT)
 
 
 class App(tk.Tk):
